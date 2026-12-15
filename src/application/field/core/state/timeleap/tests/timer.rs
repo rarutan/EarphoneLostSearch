@@ -1,6 +1,101 @@
 use super::*;
 
 #[test]
+fn provisional_clock_and_worker_follow_frame1_deadline_for_every_mode() {
+    let fps = 60.0;
+    let deadline = Instant::now();
+    for ticks in [0_i64, 3, 20] {
+        let status = TimeleapStatus {
+            model: ModelStatus::new(1),
+            phase: 0,
+            fidget_cd: -1,
+            is_boy: true,
+            raining: false,
+        };
+        let candidate = TimeleapCandidate {
+            frame1: 200,
+            frame1_tick: 100,
+            post_tick: 100 + ticks,
+            grace_frames: 0,
+            pre_frame: 200,
+            pre_sfmt_position: 200,
+            pre_status: status.clone(),
+            post_frame: 210,
+            post_sfmt_position: 210,
+            post_status: status.into(),
+            target_inputs: Vec::new().into(),
+        };
+        let mut state = FieldState {
+            seed: "12345678".into(),
+            timeleap_enabled: true,
+            timeleap_locked: true,
+            timeleap_stage: TimeleapStage::Frame1Waiting,
+            timeleap_selected_frame: Some(200),
+            timeleap_execution_candidates: vec![candidate.clone()],
+            timeleap_frame1_deadline: Some(deadline),
+            results: vec![FieldResult {
+                start_consumption: 150,
+                first_wait_frame: 0,
+                last_wait_frame: 0,
+                first_consumption: 150,
+                last_consumption: 150,
+                intervals: Vec::new(),
+                target_consumptions: Vec::new(),
+                next_blink_wait_frame: 0,
+                target_wait_frame: None,
+                target_exact: None,
+                target_frame_before: None,
+                target_frame_after: None,
+                observed_model: 0,
+                models: 1,
+                timeline: Vec::new(),
+                candidate_blinks: Vec::new(),
+                target_blink_count: None,
+                target_blink_count_offset_from_first_row: 0,
+                timeline_cursor: None,
+                target_cursor: None,
+            }],
+            ..FieldState::default()
+        };
+        let late = deadline + Duration::from_secs(1);
+        assert!(state.tick_timeleap_frame1(late));
+        assert!(state.adopt_assumed_timeleap_timeline(late));
+        assert_eq!(state.timeleap_timeline_anchor, Some(deadline));
+        assert_eq!(state.timeleap_wait_started, Some(deadline));
+        let post = 2 * (100 + ticks);
+        assert_eq!(state.current_timeline_frame_at(fps, deadline), Some(post));
+        assert_eq!(state.current_timeline_frame_at(fps, late), Some(260));
+        let request = state.timeline_extension_request().unwrap();
+        assert_eq!(request.current_timeline_frame(fps, late), Some(260));
+        let remaining = state.remaining_from_observation_at(120, fps, late).unwrap();
+        assert!((remaining - (60 + ticks * 2) as f64 / fps).abs() < 1e-8);
+        state.results[0].timeline_cursor = None;
+        state.results[0].timeline = vec![FieldTimelineRow {
+            frame: 300,
+            timeline_frame: 262,
+            duration_frames: 0,
+        }];
+        assert_eq!(
+            state.cached_blink_waits_after(
+                state.current_timeline_frame_at(fps, late).unwrap(),
+                post,
+                1,
+            ),
+            vec![262 - post],
+            "a blink two frames ahead must remain selectable for {ticks} transition ticks"
+        );
+
+        let measured = late + Duration::from_secs(1);
+        assert!(state.adopt_timeleap_candidate(candidate, measured));
+        assert_eq!(state.timeleap_assumed_transition_frames, 0);
+        assert_eq!(
+            state.current_timeline_frame_at(fps, measured + Duration::from_secs(1)),
+            Some(post + 60)
+        );
+    }
+}
+
+#[test]
 fn timeleap_frame1_deadline_is_independent_of_the_selected_timer() {
     let now = Instant::now();
     let mut state = FieldState {
@@ -46,7 +141,7 @@ fn direct_encounter_keeps_target_selected_while_target_is_recomputed() {
         pre_status: status.clone(),
         post_frame: 202,
         post_sfmt_position: 203,
-        post_status: status,
+        post_status: status.into(),
         target_inputs: Vec::new().into(),
     };
     let mut state = FieldState {
@@ -114,7 +209,7 @@ fn frame1_deadline_offset_and_transition_time_are_applied_once_after_provisional
         pre_status: status.clone(),
         post_frame: 202,
         post_sfmt_position: 203,
-        post_status: status,
+        post_status: status.into(),
         target_inputs: Vec::new().into(),
     };
     let mut state = FieldState {
@@ -290,7 +385,7 @@ fn shift_confirmed_adoption_keeps_the_measured_time_as_its_anchor() {
         pre_status: status.clone(),
         post_frame: 202,
         post_sfmt_position: 201,
-        post_status: status,
+        post_status: status.into(),
         target_inputs: Vec::new().into(),
     };
     let mut state = FieldState {
@@ -368,7 +463,8 @@ fn rechecking_assumed_timeline_keeps_all_frame1_branches_and_deadline_origin() {
             fidget_cd: -1,
             is_boy: true,
             raining: false,
-        },
+        }
+        .into(),
         target_inputs: Vec::new().into(),
     };
     let candidates = vec![
@@ -428,7 +524,7 @@ fn frame1_adoption_switches_to_recheck_radius_and_preserves_origin_through_reche
         pre_status: status.clone(),
         post_frame: 51_339,
         post_sfmt_position: 71_134,
-        post_status: status.clone(),
+        post_status: status.clone().into(),
         target_inputs: Vec::new().into(),
     };
     let mut state = FieldState {
@@ -657,7 +753,7 @@ fn provisional_frame1_initializes_search_source_when_window_opens_later() {
         pre_status: status.clone(),
         post_frame: 202,
         post_sfmt_position: 201,
-        post_status: status,
+        post_status: status.into(),
         target_inputs: Vec::new().into(),
     };
     let mut state = FieldState {

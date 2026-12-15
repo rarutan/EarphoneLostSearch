@@ -34,7 +34,7 @@ fn ready_direct_encounter_app(seed: u32) -> (UiApp, egui::Context) {
         pre_status: status.clone(),
         post_frame: 500,
         post_sfmt_position: 500,
-        post_status: status,
+        post_status: status.into(),
         target_inputs: Vec::new().into(),
     };
     app.field.select_timeleap_frame1_timer();

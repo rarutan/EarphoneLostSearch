@@ -29,8 +29,11 @@ pub(crate) const FIELD_TIMELEAP_SEARCH_RANGE: &str = "20";
 pub(crate) const FIELD_TIMELEAP_FRAME1: &str = "10000";
 pub(crate) const FIELD_TIMELEAP_SECONDS_MIN: &str = "30";
 pub(crate) const FIELD_TIMELEAP_SECONDS_MAX: &str = "60";
+pub(crate) const FIELD_TIMELEAP_SECONDS_LIMIT: i64 = 5_000;
+pub(crate) const FIELD_TIMELEAP_FRAME1_RANGE_LIMIT: i64 = 1_000_000;
 pub(crate) const FIELD_TIMELEAP_GRACE_MIN: &str = "0";
-pub(crate) const FIELD_TIMELEAP_DRIFT_RANGE_TICKS: &str = "20";
+pub(crate) const FIELD_TIMELEAP_DRIFT_RANGE_FRAMES: &str = "20";
+pub(crate) const FIELD_TIMELEAP_DRIFT_RANGE_FRAMES_LIMIT: i64 = 100_000;
 
 pub(crate) const DEFAULT_WAIT_FRAMES: &str = "0";
 pub(crate) const DEFAULT_FPS_TEXT: &str = "59.8621";

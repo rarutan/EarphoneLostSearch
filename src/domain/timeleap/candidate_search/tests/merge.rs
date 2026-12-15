@@ -573,7 +573,7 @@ fn equivalent_candidates_use_all_future_state_fields() {
         pre_status: status.clone(),
         post_frame: frame,
         post_sfmt_position: position,
-        post_status: status.clone(),
+        post_status: status.clone().into(),
         target_inputs: Vec::new().into(),
     };
     assert!(candidates_have_same_future_state(
@@ -776,6 +776,188 @@ fn shared_target_timeline_restores_each_frame1_origin_and_npc_state() {
             && candidate.post_sfmt_position == result_cursor.sfmt_position
             && candidate.post_status == result_status
     }));
+    match (&candidates[0].post_status, &candidates[1].post_status) {
+        (CandidateStatusSnapshot::Shared(first), CandidateStatusSnapshot::Shared(second)) => {
+            assert!(std::sync::Arc::ptr_eq(first, second));
+        }
+        other => panic!("merged landing status should be shared: {other:?}"),
+    }
+
+    let mut divergent = candidates[0].post_status.clone();
+    divergent.model.remain[0] = 99;
+    assert_eq!(candidates[0].post_status, result_status);
+    assert_eq!(candidates[1].post_status, result_status);
+    assert_eq!(divergent.model.remain[0], 99);
+}
+
+#[test]
+fn single_origin_restore_keeps_owned_landing_status() {
+    let status = TimeleapStatus::new(2);
+    let origin = Frame1CandidateOrigin {
+        frame1: 100,
+        frame1_tick: 50,
+        pre_frame: 100,
+        pre_sfmt_position: 100,
+        pre_status: status.clone(),
+        scan_start_tick: 50,
+    };
+    let cursor = Cursor {
+        frame: 120,
+        sfmt_position: 120,
+        tick: 60,
+    };
+
+    let candidates = restore_shared_timeline_result(
+        vec![origin],
+        cursor.tick,
+        vec![ConsiderDelayHit {
+            input_cursor: cursor,
+            landing_cursor: cursor,
+            landing_status: status.clone(),
+        }],
+    );
+
+    assert_eq!(candidates.len(), 1);
+    assert_eq!(candidates[0].post_status, status);
+    assert!(matches!(
+        candidates[0].post_status,
+        CandidateStatusSnapshot::Owned(_)
+    ));
+    assert_eq!(
+        CandidateStatusSnapshot::Owned(status.clone()),
+        CandidateStatusSnapshot::Shared(std::sync::Arc::new(status))
+    );
+}
+
+#[test]
+#[ignore = "manual merged landing-state ownership benchmark; run with --release --ignored --nocapture"]
+fn benchmark_merged_landing_state_ownership() {
+    use std::time::{Duration, Instant};
+
+    const ORIGIN_COUNT: usize = 20_000;
+    const ROUNDS: usize = 7;
+    let mut pre_status = TimeleapStatus::new(15);
+    pre_status.model.remain = (0..15).map(|model| model as i32).collect();
+    let base_origins = (0..ORIGIN_COUNT)
+        .map(|index| Frame1CandidateOrigin {
+            frame1: 10_000 + index as i64,
+            frame1_tick: 5_000 + index as i64,
+            pre_frame: 10_000 + index as i64,
+            pre_sfmt_position: 20_000 + index as i64,
+            pre_status: pre_status.clone(),
+            scan_start_tick: 6_000 + index as i64,
+        })
+        .collect::<Vec<_>>();
+    let mut landing_status = TimeleapStatus::new(15);
+    landing_status.model.remain = vec![1, 0, -5, 8, 13, 21, -1, 0, 2, 30, 4, 5, 6, 7, 8];
+    let hits = vec![
+        ConsiderDelayHit {
+            input_cursor: Cursor {
+                frame: 90_000,
+                sfmt_position: 90_000,
+                tick: 45_000,
+            },
+            landing_cursor: Cursor {
+                frame: 91_000,
+                sfmt_position: 91_000,
+                tick: 45_500,
+            },
+            landing_status: landing_status.clone(),
+        },
+        ConsiderDelayHit {
+            input_cursor: Cursor {
+                frame: 90_004,
+                sfmt_position: 90_004,
+                tick: 45_002,
+            },
+            landing_cursor: Cursor {
+                frame: 91_004,
+                sfmt_position: 91_004,
+                tick: 45_502,
+            },
+            landing_status: landing_status.clone(),
+        },
+    ];
+
+    let reference_restore = |origins: Vec<Frame1CandidateOrigin>| {
+        let representative = &hits[hits.len() / 2];
+        origins
+            .into_iter()
+            .map(|origin| TimeleapCandidate {
+                frame1: origin.frame1,
+                frame1_tick: origin.frame1_tick,
+                post_tick: origin
+                    .scan_start_tick
+                    .saturating_add(representative.landing_cursor.tick.saturating_sub(45_000)),
+                grace_frames: 0,
+                pre_frame: origin.pre_frame,
+                pre_sfmt_position: origin.pre_sfmt_position,
+                pre_status: origin.pre_status,
+                post_frame: representative.landing_cursor.frame,
+                post_sfmt_position: representative.landing_cursor.sfmt_position,
+                post_status: CandidateStatusSnapshot::Owned(representative.landing_status.clone()),
+                target_inputs: hits
+                    .iter()
+                    .map(|hit| TimeleapTargetInput {
+                        frame: hit.input_cursor.frame,
+                        tick: origin
+                            .scan_start_tick
+                            .saturating_add(hit.input_cursor.tick.saturating_sub(45_000)),
+                    })
+                    .collect::<Vec<_>>()
+                    .into(),
+            })
+            .collect::<Vec<_>>()
+    };
+    let optimized_restore = |origins| restore_shared_timeline_result(origins, 45_000, hits.clone());
+
+    let reference = reference_restore(base_origins.clone());
+    let optimized = optimized_restore(base_origins.clone());
+    assert_eq!(reference.len(), optimized.len());
+    for (reference, optimized) in reference.iter().zip(&optimized) {
+        assert_eq!(reference.frame1, optimized.frame1);
+        assert_eq!(reference.frame1_tick, optimized.frame1_tick);
+        assert_eq!(reference.post_tick, optimized.post_tick);
+        assert_eq!(reference.pre_frame, optimized.pre_frame);
+        assert_eq!(reference.pre_sfmt_position, optimized.pre_sfmt_position);
+        assert_eq!(reference.pre_status, optimized.pre_status);
+        assert_eq!(reference.post_frame, optimized.post_frame);
+        assert_eq!(reference.post_sfmt_position, optimized.post_sfmt_position);
+        assert_eq!(
+            reference.post_status.as_status(),
+            optimized.post_status.as_status()
+        );
+        assert_eq!(reference.target_inputs, optimized.target_inputs);
+    }
+
+    let mut samples = [Vec::<Duration>::new(), Vec::<Duration>::new()];
+    for round in 0..ROUNDS {
+        for optimized_first in [round % 2 == 1, round % 2 == 0] {
+            let started = Instant::now();
+            let result = if optimized_first {
+                optimized_restore(base_origins.clone())
+            } else {
+                reference_restore(base_origins.clone())
+            };
+            std::hint::black_box(&result);
+            let elapsed = started.elapsed();
+            eprintln!(
+                "merged restore round={round} shared={optimized_first} origins={} elapsed={elapsed:?}",
+                result.len()
+            );
+            samples[usize::from(optimized_first)].push(elapsed);
+            drop(result);
+        }
+    }
+    for sample in &mut samples {
+        sample.sort_unstable();
+    }
+    let reference_median = samples[0][ROUNDS / 2];
+    let optimized_median = samples[1][ROUNDS / 2];
+    eprintln!(
+        "merged restore median reference={reference_median:?} shared={optimized_median:?} ratio={:.2}x",
+        optimized_median.as_secs_f64() / reference_median.as_secs_f64()
+    );
 }
 
 #[test]
@@ -791,7 +973,7 @@ fn surviving_selection_prefers_set_or_later_middle() {
         pre_status: status.clone(),
         post_frame: 0,
         post_sfmt_position: 1,
-        post_status: status.clone(),
+        post_status: status.clone().into(),
         target_inputs: Vec::new().into(),
     };
     let b = TimeleapCandidate {
@@ -804,7 +986,7 @@ fn surviving_selection_prefers_set_or_later_middle() {
         pre_status: status.clone(),
         post_frame: 0,
         post_sfmt_position: 2,
-        post_status: status.clone(),
+        post_status: status.clone().into(),
         target_inputs: Vec::new().into(),
     };
     let c = TimeleapCandidate {
@@ -817,7 +999,7 @@ fn surviving_selection_prefers_set_or_later_middle() {
         pre_status: status.clone(),
         post_frame: 0,
         post_sfmt_position: 3,
-        post_status: status,
+        post_status: status.into(),
         target_inputs: Vec::new().into(),
     };
     assert_eq!(select_surviving_frame1(&[&a, &b, &c], Some(12)), Some(12));

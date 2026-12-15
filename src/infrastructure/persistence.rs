@@ -119,7 +119,8 @@ pub(crate) struct PersistedTimeleapTargetSearch {
     pub(crate) generation_start_frame: String,
     pub(crate) drift_search_enabled: bool,
     pub(crate) drift_search_generation_start_frame: String,
-    pub(crate) drift_range_ticks: String,
+    #[serde(rename = "drift_range_ticks")]
+    pub(crate) drift_range_frames: String,
     pub(crate) confirmed_grace_min_frames: String,
 }
 
@@ -200,8 +201,8 @@ fn default_timeleap_target_grace_min() -> String {
 fn default_timeleap_generation_start_frame() -> String {
     "10000".into()
 }
-fn default_timeleap_drift_range_ticks() -> String {
-    defaults::FIELD_TIMELEAP_DRIFT_RANGE_TICKS.into()
+fn default_timeleap_drift_range_frames() -> String {
+    defaults::FIELD_TIMELEAP_DRIFT_RANGE_FRAMES.into()
 }
 fn default_confirmed_target_grace_min_frames() -> String {
     "0".into()
@@ -266,7 +267,7 @@ impl Default for PersistedTimeleapTargetSearch {
             generation_start_frame: default_timeleap_generation_start_frame(),
             drift_search_enabled: false,
             drift_search_generation_start_frame: String::new(),
-            drift_range_ticks: default_timeleap_drift_range_ticks(),
+            drift_range_frames: default_timeleap_drift_range_frames(),
             confirmed_grace_min_frames: default_confirmed_target_grace_min_frames(),
         }
     }
@@ -473,7 +474,7 @@ mod tests {
         timeleap.target_search.generation_start_frame = "123456".into();
         timeleap.target_search.drift_search_enabled = true;
         timeleap.target_search.drift_search_generation_start_frame = "123400".into();
-        timeleap.target_search.drift_range_ticks = "37".into();
+        timeleap.target_search.drift_range_frames = "37".into();
         timeleap.target_search.confirmed_grace_min_frames = "9".into();
         timeleap.courier.your_id = true;
         let encoded = serde_json::to_string(&original).expect("persisted state serializes");
@@ -498,7 +499,10 @@ mod tests {
                 .drift_search_generation_start_frame,
             "123400"
         );
-        assert_eq!(decoded.field.timeleap.target_search.drift_range_ticks, "37");
+        assert_eq!(
+            decoded.field.timeleap.target_search.drift_range_frames,
+            "37"
+        );
         assert_eq!(
             decoded
                 .field
@@ -612,8 +616,8 @@ mod tests {
             .drift_search_generation_start_frame
             .is_empty());
         assert_eq!(
-            timeleap.target_search.drift_range_ticks,
-            defaults::FIELD_TIMELEAP_DRIFT_RANGE_TICKS
+            timeleap.target_search.drift_range_frames,
+            defaults::FIELD_TIMELEAP_DRIFT_RANGE_FRAMES
         );
         assert_eq!(timeleap.target_search.confirmed_grace_min_frames, "0");
         assert_eq!(timeleap.courier.tid, "0");

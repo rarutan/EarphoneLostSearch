@@ -28,14 +28,12 @@ impl UiApp {
             .timeleap_lifecycle_policy()
             .candidate_search_enabled
         {
-            self.field.clear_timeleap_candidates();
             return;
         }
         if !self
             .field
             .timeleap_candidate_search_inputs_ready(self.state.fps_value())
         {
-            self.field.clear_timeleap_candidates();
             return;
         }
         let (key, cached) = match self
@@ -50,6 +48,7 @@ impl UiApp {
             }
         };
         self.field.clear_notice();
+        self.field.timeleap_result_limit_notice = false;
         self.field.begin_timeleap_candidate_search();
         self.field.set_timeleap_candidate_search_key(key.clone());
         let repaint = ctx.clone();
@@ -107,8 +106,9 @@ impl UiApp {
         }
 
         match result {
-            Ok(groups) => {
-                self.field.apply_timeleap_candidate_groups(groups);
+            Ok(output) => {
+                self.field.apply_timeleap_candidate_groups(output.groups);
+                self.field.timeleap_result_limit_notice = output.truncated;
                 self.field.clear_notice();
             }
             Err(crate::domain::timeleap::TimeleapSearchFailure::Cancelled) => {

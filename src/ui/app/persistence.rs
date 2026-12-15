@@ -10,10 +10,32 @@ use crate::ui::app_types::AppTab;
 use eframe::egui;
 use std::time::{Duration, Instant};
 
+fn clamp_timeleap_seconds(value: String) -> String {
+    let trimmed = value.trim();
+    let maximum = defaults::FIELD_TIMELEAP_SECONDS_LIMIT;
+    match trimmed.parse::<i64>() {
+        Ok(seconds) if !(0..=maximum).contains(&seconds) => seconds.clamp(0, maximum).to_string(),
+        Ok(_) => value,
+        Err(_) if !trimmed.is_empty() && trimmed.bytes().all(|byte| byte.is_ascii_digit()) => {
+            let digits = trimmed.trim_start_matches('0');
+            let maximum_text = maximum.to_string();
+            if digits.len() > maximum_text.len()
+                || (digits.len() == maximum_text.len() && digits > maximum_text.as_str())
+            {
+                maximum.to_string()
+            } else {
+                value
+            }
+        }
+        _ => value,
+    }
+}
+
 impl UiApp {
     // --- Persisted input snapshot conversion ------------------------------
 
     pub(super) fn persisted_state(&self) -> PersistedAppState {
+        let (search_mode, search_is_boy) = self.field.timeleap_search_method();
         PersistedAppState {
             language: self.language,
             fps: self.state.fps.clone(),
@@ -88,13 +110,13 @@ impl UiApp {
                             .confirmed_target_search_form
                             .drift_search_generation_start_frame
                             .clone(),
-                        drift_range_ticks: if self.field.confirmed_target_search_form.initialized {
+                        drift_range_frames: if self.field.confirmed_target_search_form.initialized {
                             self.field
                                 .confirmed_target_search_form
-                                .drift_range_ticks
+                                .drift_range_frames
                                 .clone()
                         } else {
-                            defaults::FIELD_TIMELEAP_DRIFT_RANGE_TICKS.into()
+                            defaults::FIELD_TIMELEAP_DRIFT_RANGE_FRAMES.into()
                         },
                         confirmed_grace_min_frames: if self
                             .field
@@ -130,10 +152,10 @@ impl UiApp {
                     },
                     options: PersistedTimeleapOptions {
                         game_edition: self.field.timeleap_game_edition,
-                        mode: self.field.timeleap_mode,
-                        is_boy: self.field.timeleap_is_boy,
+                        mode: search_mode,
+                        is_boy: search_is_boy,
                         default_is_boy: self.field.timeleap_default_is_boy,
-                        no_dex: self.field.timeleap_no_dex,
+                        no_dex: self.field.timeleap_search_no_dex(),
                         direct_encounter: self.field.timeleap_direct_encounter,
                         consider_delay_enabled: self.field.timeleap_consider_delay_enabled,
                         consider_delay_frames: self.field.timeleap_consider_delay_frames.clone(),
@@ -203,6 +225,9 @@ impl UiApp {
         self.field.multiple_npc_search = field.multiple_npc_search;
         self.field.initial_branch_scan_span = field.initial_branch_scan_span;
         let timeleap = field.timeleap;
+        let timeleap_filter_mode = timeleap.frame1_search.filter_mode.min(1);
+        let legacy_seconds_min = timeleap.frame1_search.seconds_min.clone();
+        let legacy_seconds_max = timeleap.frame1_search.seconds_max.clone();
         self.field.timeleap_enabled = timeleap.enabled;
         self.field.timeleap_source_inputs_initialized = timeleap.source.inputs_initialized;
         self.field.restore_timeleap_source_seed_from_main();
@@ -216,23 +241,26 @@ impl UiApp {
         self.field.timeleap_default_is_boy = timeleap.options.default_is_boy;
         self.field.timeleap_direct_encounter = timeleap.options.direct_encounter;
         self.field.timeleap_search_range = timeleap.frame1_search.search_range;
-        self.field.timeleap_seconds_min = timeleap.frame1_search.seconds_min;
-        self.field.timeleap_seconds_max = timeleap.frame1_search.seconds_max;
+        self.field.timeleap_seconds_min =
+            clamp_timeleap_seconds(timeleap.frame1_search.seconds_min);
+        self.field.timeleap_seconds_max =
+            clamp_timeleap_seconds(timeleap.frame1_search.seconds_max);
         self.field.timeleap_frame1_min = timeleap.frame1_search.frame1_min.unwrap_or_else(|| {
-            if timeleap.frame1_search.filter_mode == 1 {
-                self.field.timeleap_seconds_min.clone()
+            if timeleap_filter_mode == 1 {
+                legacy_seconds_min
             } else {
                 "0".into()
             }
         });
         self.field.timeleap_frame1_max = timeleap.frame1_search.frame1_max.unwrap_or_else(|| {
-            if timeleap.frame1_search.filter_mode == 1 {
-                self.field.timeleap_seconds_max.clone()
+            if timeleap_filter_mode == 1 {
+                legacy_seconds_max
             } else {
                 crate::domain::rng::MAX_SFMT_FRAME.to_string()
             }
         });
-        self.field.timeleap_filter_mode = timeleap.frame1_search.filter_mode.min(1);
+        self.field.clamp_timeleap_frame1_search_range();
+        self.field.timeleap_filter_mode = timeleap_filter_mode;
         self.field.timeleap_grace_min = timeleap.frame1_search.grace_min;
         self.field.timeleap_target_grace_min = timeleap.target_search.grace_min;
         self.field.timeleap_generation_start_frame = timeleap.target_search.generation_start_frame;
@@ -243,8 +271,9 @@ impl UiApp {
             .confirmed_target_search_form
             .drift_search_generation_start_frame =
             timeleap.target_search.drift_search_generation_start_frame;
-        self.field.confirmed_target_search_form.drift_range_ticks =
-            timeleap.target_search.drift_range_ticks;
+        self.field.confirmed_target_search_form.drift_range_frames =
+            timeleap.target_search.drift_range_frames;
+        self.field.normalize_confirmed_target_drift_range_frames();
         self.field.confirmed_target_search_form.grace_min_frames =
             timeleap.target_search.confirmed_grace_min_frames;
         self.field.timeleap_no_dex = timeleap.options.no_dex;

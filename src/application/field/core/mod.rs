@@ -780,9 +780,7 @@ fn search_v12_with_cache_cancelable_with_span(
         )
     });
 
-    // 観測列に一致したモデル番号が入力番号と異なる場合は、入力番号へ
-    // 開始位置を正規化してから同じ条件でTimelineを再生成する。元候補より
-    // 前へ戻る変換は、別の初期読み込みや-5分岐を含むため候補にしない。
+    // 異なるモデル番号は、分岐を跨がない前方位置で独立に再生成する。
     results =
         resolve_observed_model_candidates(results, config, &raw_config, &interval_values, cancel);
 
@@ -818,9 +816,8 @@ fn search_v12_with_cache_cancelable_with_span(
 
 /// 観測列に一致したモデル番号を、入力されたモデル番号へ変換して再検証する。
 ///
-/// 変換後の開始位置が元候補より前になる場合は、候補を破棄せず元の候補を
-/// NPC番号不一致のフォールバックとして残す。変換後Timelineが観測したSFMT
-/// 位置列まで一致した場合だけ、再生成結果を採用する。
+/// 一周先を含む前方の変換候補を再生成し、観測したSFMT位置列まで一致した
+/// 場合だけ採用する。変換できない候補は番号不一致のフォールバックに残す。
 fn resolve_observed_model_candidates(
     results: Vec<FieldResult>,
     display_config: &FieldConfig,
@@ -837,11 +834,21 @@ fn resolve_observed_model_candidates(
             continue;
         }
 
-        let Some(shifted_start) = shifted_start_for_requested_model(
+        let shifted_start = shifted_start_for_requested_model(
             result.start_consumption,
             result.observed_model,
             requested_model,
-        ) else {
+        )
+        .or_else(|| {
+            wrapped_start_for_requested_model(
+                result.start_consumption,
+                result.observed_model,
+                requested_model,
+                result.models,
+                values,
+            )
+        });
+        let Some(shifted_start) = shifted_start else {
             fallbacks.push(result);
             continue;
         };
@@ -894,6 +901,27 @@ fn shifted_start_for_requested_model(
 ) -> Option<i64> {
     let shifted = start_consumption.checked_add(observed_model as i64 - requested_model as i64)?;
     (shifted >= start_consumption).then_some(shifted)
+}
+
+/// 一周先を別のTimelineとして照合する。初期分岐を跨ぐ対応は作らない。
+fn wrapped_start_for_requested_model(
+    start: i64,
+    observed_model: usize,
+    requested_model: usize,
+    models: usize,
+    values: &SearchValues,
+) -> Option<i64> {
+    if observed_model >= requested_model || requested_model >= models {
+        return None;
+    }
+    let distance = models.checked_sub(requested_model.checked_sub(observed_model)?)?;
+    let shifted = start.checked_add(i64::try_from(distance).ok()?)?;
+    for position in start..shifted {
+        if values.get(position)? & 0x7f == 0 {
+            return None;
+        }
+    }
+    Some(shifted)
 }
 
 /// 初期読み込み境界を表す候補開始位置を生成する。

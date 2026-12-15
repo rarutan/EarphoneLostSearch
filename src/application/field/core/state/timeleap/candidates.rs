@@ -2,6 +2,7 @@ use super::*;
 
 impl FieldState {
     pub(crate) fn clear_timeleap_candidates(&mut self) {
+        self.timeleap_search_options_override = None;
         if !self.timeleap_enabled {
             self.restore_timeleap_recheck_interval_tolerance();
         }
@@ -154,8 +155,17 @@ impl FieldState {
         let Ok(frame1) = self.timeleap_frame1_input.trim().parse::<i64>() else {
             return false;
         };
-        let Ok(courier) = self.timeleap_courier_config() else {
-            return false;
+        let courier = if self.timeleap_mode == TimeleapMode::Courier {
+            let Ok(courier) = self.timeleap_courier_config() else {
+                return false;
+            };
+            if courier.generation_profile() != preview.config.courier.generation_profile() {
+                return false;
+            }
+            preview.config.courier.clone()
+        } else {
+            // Courier settings are not inputs to the menu/dialogue transition.
+            preview.config.courier.clone()
         };
         // The live cursor advances continuously while waiting for Frame1. Compare
         // only the request's stable inputs; calling prepare_timeleap_frame1 here
@@ -404,9 +414,14 @@ impl FieldState {
         let mut current_config = config.clone();
         preview_config.start_frame = 0;
         current_config.start_frame = 0;
+        let courier_matches = current_config.mode != TimeleapMode::Courier
+            || preview_config.courier.generation_profile()
+                == current_config.courier.generation_profile();
+        current_config.courier = preview_config.courier.clone();
         (preview.frame1 == frame1
             && preview.target_frame == self.committed_target_frame()
             && preview_config == current_config
+            && courier_matches
             && preview.start == *start)
             .then_some(preview.preparation)
     }
@@ -475,18 +490,75 @@ impl FieldState {
     }
 
     pub(crate) fn timeleap_candidate_search_inputs_ready(&self, _fps: f64) -> bool {
-        if !self.timeleap_lifecycle_policy().candidate_search_enabled
-            || (self.timeleap_consider_delay_enabled
-                && self.timeleap_consider_delay_value().is_err())
-        {
-            return false;
+        self.timeleap_lifecycle_policy().candidate_search_enabled
+            && self.validate_timeleap_candidate_search_fields().is_ok()
+    }
+
+    fn validate_timeleap_candidate_search_fields(&self) -> Result<(), String> {
+        if self.timeleap_enabled && self.timeleap_consider_delay_enabled {
+            self.timeleap_consider_delay_value()?;
         }
-        self.parsed_timeleap_source().is_ok()
-            && self
-                .timeleap_generation_start_frame
-                .trim()
-                .parse::<i64>()
-                .is_ok_and(|frame| (0..=crate::domain::rng::MAX_SFMT_FRAME).contains(&frame))
+        self.timeleap_search_courier_config()?;
+        self.parsed_timeleap_source()?;
+        self.validate_candidate_filter_range()?;
+        parse_bounded_timeleap_value(
+            &self.timeleap_generation_start_frame,
+            0,
+            crate::domain::rng::MAX_SFMT_FRAME,
+            "生成開始Frame",
+        )?;
+        parse_bounded_timeleap_value(&self.timeleap_search_range, 0, 98, "乗り移り範囲")?;
+        parse_bounded_timeleap_value(&self.timeleap_grace_min, 0, 98, "猶予Frame")?;
+        parse_bounded_timeleap_value(&self.timeleap_target_grace_min, 0, 98, "猶予Frame")?;
+        Ok(())
+    }
+
+    fn validate_candidate_filter_range(&self) -> Result<(), String> {
+        let bounds = if self.timeleap_filter_mode == 1 {
+            let frame1_upper_bound = Self::timeleap_frame1_input_upper_bound();
+            (
+                parse_bounded_timeleap_value(
+                    &self.timeleap_frame1_min,
+                    0,
+                    frame1_upper_bound,
+                    "Frame1の下限",
+                ),
+                parse_bounded_timeleap_value(
+                    &self.timeleap_frame1_max,
+                    0,
+                    frame1_upper_bound,
+                    "Frame1の上限",
+                ),
+            )
+        } else {
+            (
+                parse_bounded_timeleap_value(
+                    &self.timeleap_seconds_min,
+                    0,
+                    crate::application::defaults::FIELD_TIMELEAP_SECONDS_LIMIT,
+                    "秒数の下限",
+                ),
+                parse_bounded_timeleap_value(
+                    &self.timeleap_seconds_max,
+                    0,
+                    crate::application::defaults::FIELD_TIMELEAP_SECONDS_LIMIT,
+                    "秒数の上限",
+                ),
+            )
+        };
+        let (min, max) = (bounds.0?, bounds.1?);
+        if min > max {
+            return Err(if self.timeleap_filter_mode == 1 {
+                "Frame1の下限は上限以下にしてください。".into()
+            } else {
+                "秒数の下限は上限以下にしてください。".into()
+            });
+        }
+        if max.saturating_sub(min) > crate::application::defaults::FIELD_TIMELEAP_FRAME1_RANGE_LIMIT
+        {
+            return Err("Frame1検索範囲は最大1,000,000Fにしてください。".into());
+        }
+        Ok(())
     }
 
     pub(crate) fn timeleap_search_completed_without_candidates(&self) -> bool {
@@ -494,27 +566,42 @@ impl FieldState {
             && self.timeleap_candidate_groups.is_empty()
     }
 
+    pub(crate) fn timeleap_candidate_search_failed(&self) -> bool {
+        self.timeleap_search_status == TimeleapSearchStatus::Failed
+    }
+
+    pub(crate) fn timeleap_courier_candidate_search_error(&self) -> Option<String> {
+        self.timeleap_search_courier_config().err()
+    }
+
     pub(crate) fn timeleap_courier_validation(&self) -> Result<(), String> {
-        if self.timeleap_mode != TimeleapMode::Courier {
+        self.timeleap_courier_validation_for_mode(self.timeleap_mode)
+    }
+
+    pub(super) fn timeleap_courier_validation_for_mode(
+        &self,
+        mode: TimeleapMode,
+    ) -> Result<(), String> {
+        if mode != TimeleapMode::Courier {
             return Ok(());
         }
         if self.timeleap_courier_pid_type == 3 && self.timeleap_courier_pid.trim().is_empty() {
-            return Err("固定PIDを入力してください。".into());
+            return Err("PIDを入力してください。".into());
         }
         let iv_count = self
             .timeleap_courier_iv_count
             .trim()
             .parse::<u8>()
-            .map_err(|_| "配達員のV個体数を確認してください。".to_string())?;
+            .map_err(|_| "V個体数を確認してください。".to_string())?;
         if iv_count > 6 {
-            return Err("配達員のV個体数は6以下にしてください。".into());
+            return Err("V個体数を確認してください。".into());
         }
         if self
             .timeleap_courier_fixed_ivs
             .iter()
             .any(|value| *value < -1 || *value > 31)
         {
-            return Err("配達員の固定IVは-1から31で指定してください。".into());
+            return Err("固定IVを確認してください。".into());
         }
         let fixed_count = self
             .timeleap_courier_fixed_ivs
@@ -522,7 +609,7 @@ impl FieldState {
             .filter(|value| **value >= 0)
             .count();
         if iv_count as usize > 6usize.saturating_sub(fixed_count) {
-            return Err("配達員の確定IV数とV個体数の組み合わせを確認してください。".into());
+            return Err("V個体数と固定IVを確認してください。".into());
         }
         Ok(())
     }
@@ -551,10 +638,7 @@ impl FieldState {
         &mut self,
         fps: f64,
     ) -> Result<(TimeleapSearchKey, Option<ObservationCache>), String> {
-        if self.timeleap_enabled && self.timeleap_consider_delay_enabled {
-            self.timeleap_consider_delay_value()?;
-        }
-        self.timeleap_courier_validation()?;
+        self.validate_timeleap_candidate_search_fields()?;
         let (seed, start_frame, models) = self.parsed_timeleap_source()?;
         let current_tick = if self.timeleap_source_matches_running_timeline(fps) {
             self.current_timeline_frame_at(fps, Instant::now())
@@ -566,20 +650,26 @@ impl FieldState {
         let timeline_start =
             crate::domain::timeleap::TimeleapTimelineStart::initial(start_frame, models);
         let (min_ticks, max_ticks, frame1_filter) = if self.timeleap_filter_mode == 1 {
+            let frame1_upper_bound = Self::timeleap_frame1_input_upper_bound();
             let min_frame = parse_bounded_timeleap_value(
                 &self.timeleap_frame1_min,
                 0,
-                crate::domain::rng::MAX_SFMT_FRAME,
+                frame1_upper_bound,
                 "Frame1の下限",
             )?;
             let max_frame = parse_bounded_timeleap_value(
                 &self.timeleap_frame1_max,
                 0,
-                crate::domain::rng::MAX_SFMT_FRAME,
+                frame1_upper_bound,
                 "Frame1の上限",
             )?;
             if min_frame > max_frame {
                 return Err("Frame1の下限は上限以下にしてください。".into());
+            }
+            if max_frame.saturating_sub(min_frame)
+                > crate::application::defaults::FIELD_TIMELEAP_FRAME1_RANGE_LIMIT
+            {
+                return Err("Frame1検索範囲は最大1,000,000Fにしてください。".into());
             }
             let max_ticks = max_frame
                 .saturating_sub(start_frame)
@@ -588,10 +678,18 @@ impl FieldState {
                 .saturating_add(1);
             (0, max_ticks, Some((min_frame, max_frame)))
         } else {
-            let min_seconds =
-                parse_bounded_timeleap_value(&self.timeleap_seconds_min, 0, 999, "秒数の下限")?;
-            let max_seconds =
-                parse_bounded_timeleap_value(&self.timeleap_seconds_max, 0, 999, "秒数の上限")?;
+            let min_seconds = parse_bounded_timeleap_value(
+                &self.timeleap_seconds_min,
+                0,
+                crate::application::defaults::FIELD_TIMELEAP_SECONDS_LIMIT,
+                "秒数の下限",
+            )?;
+            let max_seconds = parse_bounded_timeleap_value(
+                &self.timeleap_seconds_max,
+                0,
+                crate::application::defaults::FIELD_TIMELEAP_SECONDS_LIMIT,
+                "秒数の上限",
+            )?;
             if min_seconds > max_seconds {
                 return Err("秒数の下限は上限以下にしてください。".into());
             }
@@ -614,6 +712,7 @@ impl FieldState {
         if !(0..=crate::domain::rng::MAX_SFMT_FRAME).contains(&generation_start_frame) {
             return Err("生成開始Frameは0〜50,000,000Fで入力してください。".into());
         }
+        let (search_mode, search_is_boy) = self.timeleap_search_method();
         let config = TimeleapConfig {
             seed,
             start_frame,
@@ -621,37 +720,10 @@ impl FieldState {
             models,
             min_frame1_elapsed_ticks: min_ticks,
             max_frame1_elapsed_ticks: max_ticks,
-            mode: self.timeleap_mode,
-            is_boy: self.timeleap_is_boy,
+            mode: search_mode,
+            is_boy: search_is_boy,
             handoff_range_frames: handoff_range,
-            courier: CourierConfig {
-                no_dex: self.timeleap_no_dex && self.timeleap_uses_courier_method(),
-                your_id: self.timeleap_courier_your_id,
-                is_egg: self.timeleap_courier_is_egg,
-                iv_count: self
-                    .timeleap_courier_iv_count
-                    .trim()
-                    .parse()
-                    .map_err(|_| "配達員のV個体数を確認してください。")?,
-                ability_locked: self.timeleap_courier_ability_locked,
-                nature_locked: self.timeleap_courier_nature_locked,
-                gender_locked: self.timeleap_courier_gender_locked,
-                ec: if self.timeleap_courier_ec.trim().is_empty() {
-                    None
-                } else {
-                    Some(parse_seed(&self.timeleap_courier_ec)?)
-                },
-                pid_type: self.timeleap_courier_pid_type,
-                pid: if self.timeleap_courier_pid.trim().is_empty() {
-                    0
-                } else {
-                    parse_seed(&self.timeleap_courier_pid)?
-                },
-                fixed_ivs: self.timeleap_courier_fixed_ivs,
-                ability: self.timeleap_courier_ability,
-                nature: self.timeleap_courier_nature,
-                gender_ratio: self.timeleap_courier_gender_ratio,
-            },
+            courier: self.timeleap_search_courier_config()?,
         };
         let consider_delay = if self.timeleap_enabled && self.timeleap_consider_delay_enabled {
             Some(crate::domain::timeleap::ConsiderDelayConfig {
@@ -733,33 +805,10 @@ impl FieldState {
             mode: self.timeleap_mode,
             is_boy: self.timeleap_is_boy,
             handoff_range_frames,
-            courier: CourierConfig {
-                no_dex: self.timeleap_no_dex && self.timeleap_uses_courier_method(),
-                your_id: self.timeleap_courier_your_id,
-                is_egg: self.timeleap_courier_is_egg,
-                iv_count: self
-                    .timeleap_courier_iv_count
-                    .trim()
-                    .parse()
-                    .map_err(|_| "配達員のV個体数を確認してください。")?,
-                ability_locked: self.timeleap_courier_ability_locked,
-                nature_locked: self.timeleap_courier_nature_locked,
-                gender_locked: self.timeleap_courier_gender_locked,
-                ec: if self.timeleap_courier_ec.trim().is_empty() {
-                    None
-                } else {
-                    Some(parse_seed(&self.timeleap_courier_ec)?)
-                },
-                pid_type: self.timeleap_courier_pid_type,
-                pid: if self.timeleap_courier_pid.trim().is_empty() {
-                    0
-                } else {
-                    parse_seed(&self.timeleap_courier_pid)?
-                },
-                fixed_ivs: self.timeleap_courier_fixed_ivs,
-                ability: self.timeleap_courier_ability,
-                nature: self.timeleap_courier_nature,
-                gender_ratio: self.timeleap_courier_gender_ratio,
+            courier: if self.timeleap_mode == TimeleapMode::Courier {
+                self.timeleap_courier_config()?
+            } else {
+                CourierConfig::default()
             },
         };
         let cache = self
@@ -791,6 +840,7 @@ impl FieldState {
     }
 
     pub(crate) fn begin_timeleap_frame1_preparation(&mut self) {
+        self.timeleap_search_options_override = None;
         self.clear_notice();
         // Readyが所有する以後の時計を、Ready前のpreview完了が上書きしない。
         self.timeleap_frame1_preview_generation =
@@ -807,6 +857,7 @@ impl FieldState {
     pub(crate) fn abort_timeleap_frame1_preparation(&mut self) {
         self.timeleap_frame1_preparing = false;
         self.timeleap_nominal_tick = None;
+        self.release_timeleap_search_options();
         self.timeleap_locked = false;
         self.target_input_locked = false;
     }
@@ -924,6 +975,15 @@ impl FieldState {
             || !(0..=crate::domain::rng::MAX_SFMT_FRAME).contains(&target_frame)
         {
             return false;
+        }
+
+        if self.timeleap_frame1_input.trim().parse::<i64>().ok() == Some(frame1)
+            && self.committed_target_frame() == Some(target_frame)
+            && self.target_consumption.trim().parse::<i64>().ok() == Some(target_frame)
+            && !self.target_dirty
+        {
+            self.timeleap_selected_frame = Some(frame1);
+            return true;
         }
 
         self.confirmed_target_timeline_generation =

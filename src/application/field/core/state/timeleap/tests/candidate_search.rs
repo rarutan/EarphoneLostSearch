@@ -206,14 +206,45 @@ fn candidate_search_upper_seconds_bound_includes_the_full_display_bucket() {
     state.timeleap_source_npc_count = "15".into();
     state.timeleap_generation_start_frame = "69846".into();
     state.timeleap_seconds_min = "30".into();
-    state.timeleap_seconds_max = "109".into();
+    state.timeleap_seconds_max = "59".into();
 
     let (key, _) = state
         .prepare_timeleap_candidate_search(crate::domain::timing::DEFAULT_FPS)
         .expect("the displayed seconds range should prepare");
 
     assert_eq!(key.config.min_frame1_elapsed_ticks, 900);
-    assert_eq!(key.config.max_frame1_elapsed_ticks, 3_299);
+    assert_eq!(key.config.max_frame1_elapsed_ticks, 1_799);
+}
+
+#[test]
+fn candidate_search_accepts_five_thousand_seconds_and_rejects_out_of_range_before_start() {
+    let mut state = FieldState::default();
+    state.timeleap_enabled = true;
+    state.timeleap_consider_delay_enabled = false;
+    state.timeleap_source_inputs_initialized = true;
+    state.timeleap_source_seed = "12345678".into();
+    state.timeleap_source_starting_frame = "480".into();
+    state.timeleap_source_npc_count = "1".into();
+    state.timeleap_generation_start_frame = "10000".into();
+    state.timeleap_seconds_min = "30".into();
+    state.timeleap_seconds_max = "5000".into();
+
+    assert!(state.timeleap_candidate_search_inputs_ready(60.0));
+    let (key, _) = state
+        .prepare_timeleap_candidate_search(crate::domain::timing::DEFAULT_FPS)
+        .expect("30..5000 seconds is a valid search range");
+    assert_eq!(key.config.min_frame1_elapsed_ticks, 900);
+    assert_eq!(key.config.max_frame1_elapsed_ticks, 150_029);
+
+    state.timeleap_seconds_max = "5001".into();
+    assert!(!state.timeleap_candidate_search_inputs_ready(60.0));
+    assert!(state
+        .prepare_timeleap_candidate_search(crate::domain::timing::DEFAULT_FPS)
+        .is_err());
+
+    state.timeleap_seconds_max = "5000".into();
+    state.timeleap_seconds_min = "5001".into();
+    assert!(!state.timeleap_candidate_search_inputs_ready(60.0));
 }
 
 #[test]
@@ -228,7 +259,7 @@ fn candidate_search_frame1_mode_uses_absolute_frame_bounds() {
     state.timeleap_source_npc_count = "15".into();
     state.timeleap_generation_start_frame = "69846".into();
     state.timeleap_seconds_min = "30".into();
-    state.timeleap_seconds_max = "120".into();
+    state.timeleap_seconds_max = "5000".into();
     state.timeleap_frame1_min = "10000".into();
     state.timeleap_frame1_max = "12000".into();
 
@@ -242,6 +273,92 @@ fn candidate_search_frame1_mode_uses_absolute_frame_bounds() {
 }
 
 #[test]
+fn candidate_search_frame1_window_width_is_one_million_and_frame_values_are_absolute() {
+    let mut state = FieldState::default();
+    state.timeleap_enabled = true;
+    state.timeleap_consider_delay_enabled = false;
+    state.timeleap_filter_mode = 1;
+    state.timeleap_source_inputs_initialized = true;
+    state.timeleap_source_seed = "12345678".into();
+    state.timeleap_source_starting_frame = "50000".into();
+    state.timeleap_source_npc_count = "1".into();
+    state.timeleap_generation_start_frame = "10000".into();
+    state.timeleap_frame1_min = "50000".into();
+    state.timeleap_frame1_max = "1050000".into();
+
+    assert_eq!(
+        FieldState::timeleap_frame1_input_upper_bound(),
+        crate::domain::rng::MAX_SFMT_FRAME
+    );
+    assert!(state.timeleap_candidate_search_inputs_ready(60.0));
+    let (key, _) = state
+        .prepare_timeleap_candidate_search(crate::domain::timing::DEFAULT_FPS)
+        .expect("the full one-million-Frame1 range should be accepted");
+    assert_eq!(key.frame1_filter, Some((50_000, 1_050_000)));
+
+    state.timeleap_frame1_max = "1050001".into();
+    assert!(!state.timeleap_candidate_search_inputs_ready(60.0));
+    assert!(state
+        .prepare_timeleap_candidate_search(crate::domain::timing::DEFAULT_FPS)
+        .is_err());
+
+    state.timeleap_source_starting_frame =
+        (crate::domain::rng::MAX_SFMT_FRAME - 500_000).to_string();
+    assert_eq!(
+        FieldState::timeleap_frame1_input_upper_bound(),
+        crate::domain::rng::MAX_SFMT_FRAME
+    );
+    state.timeleap_source_starting_frame = "400".into();
+    assert_eq!(state.timeleap_frame1_min, "50000");
+    assert_eq!(state.timeleap_frame1_max, "1050001");
+
+    state.timeleap_frame1_min = "49000000".into();
+    state.timeleap_frame1_max = "50000000".into();
+    state.timeleap_generation_start_frame = "49999000".into();
+    assert!(state.timeleap_candidate_search_inputs_ready(60.0));
+    let (key, _) = state
+        .prepare_timeleap_candidate_search(crate::domain::timing::DEFAULT_FPS)
+        .expect("a high absolute Frame1 window should be valid for a low StartingFrame");
+    assert_eq!(key.frame1_filter, Some((49_000_000, 50_000_000)));
+}
+
+#[test]
+fn frame1_range_clamp_uses_global_frame_limit_and_preserves_the_selected_endpoint() {
+    let mut state = FieldState::default();
+    state.timeleap_source_starting_frame = "50000".into();
+    state.timeleap_frame1_min = "49000000".into();
+    state.timeleap_frame1_max = "999999999999999999999999".into();
+
+    state.clamp_timeleap_frame1_search_range();
+
+    assert_eq!(state.timeleap_frame1_min, "49000000");
+    assert_eq!(state.timeleap_frame1_max, "50000000");
+
+    state.timeleap_source_starting_frame = "20000".into();
+    state.clamp_timeleap_frame1_search_range();
+    assert_eq!(state.timeleap_frame1_min, "49000000");
+    assert_eq!(state.timeleap_frame1_max, "50000000");
+
+    state.timeleap_frame1_min = "0".into();
+    state.timeleap_frame1_max = "50000000".into();
+    state.clamp_timeleap_frame1_search_range_preserving_max();
+    assert_eq!(state.timeleap_frame1_min, "49000000");
+    assert_eq!(state.timeleap_frame1_max, "50000000");
+}
+
+#[test]
+fn seconds_range_clamp_caps_both_bounds_at_five_thousand_seconds() {
+    let mut state = FieldState::default();
+    state.timeleap_seconds_min = "5001".into();
+    state.timeleap_seconds_max = "999999999999999999999999".into();
+
+    state.clamp_timeleap_seconds_search_range();
+
+    assert_eq!(state.timeleap_seconds_min, "5000");
+    assert_eq!(state.timeleap_seconds_max, "5000");
+}
+
+#[test]
 fn seconds_and_frame1_filter_ranges_remain_independent_across_mode_changes() {
     let mut state = FieldState::default();
     state.timeleap_enabled = true;
@@ -252,7 +369,7 @@ fn seconds_and_frame1_filter_ranges_remain_independent_across_mode_changes() {
     state.timeleap_source_npc_count = "15".into();
     state.timeleap_generation_start_frame = "69846".into();
     state.timeleap_seconds_min = "30".into();
-    state.timeleap_seconds_max = "120".into();
+    state.timeleap_seconds_max = "5000".into();
     state.timeleap_frame1_min = "10000".into();
     state.timeleap_frame1_max = "12000".into();
     state.timeleap_filter_mode = 1;
@@ -265,9 +382,9 @@ fn seconds_and_frame1_filter_ranges_remain_independent_across_mode_changes() {
         .prepare_timeleap_candidate_search(crate::domain::timing::DEFAULT_FPS)
         .unwrap();
     assert_eq!(seconds_key.config.min_frame1_elapsed_ticks, 900);
-    assert_eq!(seconds_key.config.max_frame1_elapsed_ticks, 3_629);
+    assert_eq!(seconds_key.config.max_frame1_elapsed_ticks, 150_029);
     assert_eq!(state.timeleap_seconds_min, "30");
-    assert_eq!(state.timeleap_seconds_max, "120");
+    assert_eq!(state.timeleap_seconds_max, "5000");
     assert_eq!(state.timeleap_frame1_min, "10000");
     assert_eq!(state.timeleap_frame1_max, "12000");
 }
@@ -1061,7 +1178,7 @@ fn applying_candidate_results_keeps_manual_frame1_selection() {
                 pre_status: status.clone(),
                 post_frame: 100,
                 post_sfmt_position: 100,
-                post_status: status.clone(),
+                post_status: status.clone().into(),
                 target_inputs: vec![crate::domain::timeleap::TimeleapTargetInput {
                     frame: 100,
                     tick: 360,
@@ -1093,7 +1210,7 @@ fn applying_candidate_results_keeps_manual_frame1_selection() {
                 pre_status: status.clone(),
                 post_frame: 200,
                 post_sfmt_position: 200,
-                post_status: status,
+                post_status: status.into(),
                 target_inputs: vec![crate::domain::timeleap::TimeleapTargetInput {
                     frame: 200,
                     tick: 210,
@@ -1232,7 +1349,7 @@ fn changing_edition_maps_a_unique_encounter_and_preserves_courier_selection() {
     state.timeleap_search_preset = find_unique_preset(GameEdition::UltraSunUltraMoon, 791, "")
         .expect("USUM Solgaleo preset")
         .1;
-    assert!(state.set_timeleap_game_edition(GameEdition::SunMoon));
+    assert!(!state.set_timeleap_game_edition(GameEdition::SunMoon));
     assert_eq!(state.timeleap_game_edition, GameEdition::SunMoon);
     let selected = selected_preset_for(
         state.timeleap_game_edition,
@@ -1280,7 +1397,7 @@ fn switching_to_an_edition_without_the_selected_encounter_uses_its_neutral_prese
         ..FieldState::default()
     };
 
-    assert!(state.set_timeleap_game_edition(GameEdition::SunMoon));
+    assert!(!state.set_timeleap_game_edition(GameEdition::SunMoon));
     assert_eq!(state.timeleap_search_category, 0);
     assert_eq!(state.timeleap_search_preset, 0);
     assert_eq!(state.timeleap_consider_delay_frames, "0");
@@ -1298,6 +1415,19 @@ fn setting_a_candidate_row_updates_frame1_and_a_input_target_only() {
     assert_eq!(state.target_last_committed, "600");
     assert_eq!(state.timeleap_selected_frame, Some(500));
     assert_eq!(state.timeleap_generation_start_frame, "123456");
+}
+
+#[test]
+fn setting_same_candidate_restores_uncommitted_target_input() {
+    let mut state = FieldState::default();
+    assert!(state.set_timeleap_candidate_inputs(500, 600));
+    state.target_consumption = "700".into();
+    state.target_dirty = true;
+
+    assert!(state.set_timeleap_candidate_inputs(500, 600));
+    assert_eq!(state.target_consumption, "600");
+    assert_eq!(state.committed_target_frame(), Some(600));
+    assert!(!state.target_dirty);
 }
 
 #[test]

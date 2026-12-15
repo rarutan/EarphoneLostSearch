@@ -145,9 +145,22 @@ pub(crate) struct TimelineExtensionRequest {
     projection_through_tick: i64,
     timeleap_stage: TimeleapStage,
     timeleap_timeline_anchor: Option<Instant>,
+    timeleap_assumed_transition_frames: i64,
     timeleap_recheck_pause_frame: Option<i64>,
     observation_anchor: Option<Instant>,
     frame1_target_consumption: Option<i64>,
+}
+
+fn timeline_position_after_anchor(
+    start_frame: i64,
+    transition_frames: i64,
+    anchor: Instant,
+    fps: f64,
+    now: Instant,
+) -> i64 {
+    let elapsed = seconds_to_game_frames(now.saturating_duration_since(anchor).as_secs_f64(), fps)
+        .floor() as i64;
+    start_frame.saturating_add(elapsed.saturating_sub(transition_frames.max(0)).max(0))
 }
 
 /// Timeline-only result. The UI applies it only while its generation and identity match.
@@ -444,7 +457,7 @@ impl TimeleapShiftResolutionRequest {
             i64,
             i64,
             i64,
-            crate::domain::timeleap::TimeleapStatus,
+            crate::domain::timeleap::CandidateStatusSnapshot,
         )> = None;
         let mut frame1_candidates =
             std::collections::BTreeMap::<i64, (usize, TimeleapCandidate)>::new();
@@ -584,7 +597,7 @@ pub(crate) struct ConfirmedTargetSearchForm {
     pub initialized: bool,
     pub drift_search_enabled: bool,
     pub drift_search_generation_start_frame: String,
-    pub drift_range_ticks: String,
+    pub drift_range_frames: String,
     pub grace_min_frames: String,
     /// Form values captured by the last explicit search; result decoration must not drift
     /// while the user edits the next search.
@@ -633,6 +646,8 @@ pub struct FieldState {
     pub timeleap_frame1_input: String,
     pub timeleap_mode: TimeleapMode,
     pub timeleap_is_boy: bool,
+    /// Search-only method/No Dex edits while the execution settings are locked.
+    timeleap_search_options_override: Option<(TimeleapMode, bool, bool)>,
     pub timeleap_default_is_boy: bool,
     pub timeleap_search_range: String,
     pub timeleap_seconds_min: String,
@@ -682,6 +697,8 @@ pub struct FieldState {
     /// 表示用の種族番号。乱数計算には使用しない。
     pub timeleap_courier_species_id: u16,
     pub timeleap_search_window_open: bool,
+    /// 検索結果上限を超えたとき、Timeleap検索Viewportに表示する一時通知。
+    pub timeleap_result_limit_notice: bool,
     pub(crate) timeleap_reachability_form: TimeleapReachabilityForm,
     pub(crate) confirmed_target_search_form: ConfirmedTargetSearchForm,
     pub(crate) confirmed_target_timeline_generation: u64,
@@ -846,6 +863,7 @@ impl Default for FieldState {
             timeleap_frame1_input: defaults::FIELD_TIMELEAP_FRAME1.into(),
             timeleap_mode: TimeleapMode::Menu,
             timeleap_is_boy: true,
+            timeleap_search_options_override: None,
             timeleap_default_is_boy: true,
             timeleap_search_range: defaults::FIELD_TIMELEAP_SEARCH_RANGE.into(),
             timeleap_seconds_min: defaults::FIELD_TIMELEAP_SECONDS_MIN.into(),
@@ -888,6 +906,7 @@ impl Default for FieldState {
             timeleap_courier_sid: "0".into(),
             timeleap_courier_species_id: 0,
             timeleap_search_window_open: false,
+            timeleap_result_limit_notice: false,
             timeleap_reachability_form: TimeleapReachabilityForm::default(),
             confirmed_target_search_form: ConfirmedTargetSearchForm::default(),
             confirmed_target_timeline_generation: 0,

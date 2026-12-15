@@ -897,7 +897,7 @@ fn event7_window_bound_uses_observed_generation_consumption_not_fixed_padding() 
 }
 
 #[test]
-fn no_dex_event7_consumption_bound_scan_respects_cancellation() {
+fn no_dex_event7_consumption_bound_scan_cancels_promptly() {
     let seed = 0x7627_5c90;
     let target_frame = 500_000;
     let config = TimeleapConfig {
@@ -931,13 +931,21 @@ fn no_dex_event7_consumption_bound_scan_respects_cancellation() {
         sfmt_position: config.start_frame,
         tick: 0,
     };
-    // Exercise the scan's cancellation checks deterministically. A timed
-    // canceller made this assertion depend on runner scheduling and could run
-    // after the scan had already completed on faster platforms.
-    let cancel = AtomicBool::new(true);
+    let cancel = Arc::new(AtomicBool::new(false));
+    let cancel_worker = cancel.clone();
+    let (started_tx, started_rx) = std::sync::mpsc::channel();
+    let canceller = std::thread::spawn(move || {
+        started_rx.recv().expect("search start signal");
+        std::thread::sleep(Duration::from_millis(2));
+        cancel_worker.store(true, Ordering::Release);
+    });
+
     let started = std::time::Instant::now();
-    let result = max_event_generation_consumption(&cache, &delay, &config, cursor, Some(&cancel));
+    started_tx.send(()).expect("start cancellation timer");
+    let result =
+        max_event_generation_consumption(&cache, &delay, &config, cursor, Some(cancel.as_ref()));
     let elapsed = started.elapsed();
+    canceller.join().expect("cancellation worker");
 
     assert!(result.is_err_and(|error| error.contains("キャンセル")));
     assert!(
@@ -947,12 +955,13 @@ fn no_dex_event7_consumption_bound_scan_respects_cancellation() {
 }
 
 #[test]
-fn no_dex_event7_delay_entry_respects_cancellation() {
+fn no_dex_event7_delay_tick_loop_cancels_promptly() {
     use super::super::super::runtime::consider_delay_landing_frame_cancelable;
 
     let delay = ConsiderDelayConfig {
-        // Large enough to catch accidental uncancelled work; the flag below
-        // is already set so this test itself does not depend on thread timing.
+        // Keep the uncancelled work well beyond the 2 ms canceller delay.
+        // The old 400_000F workload could finish before the other thread ran,
+        // making this timing test fail despite correct cancellation behavior.
         delay_frames: 20_000_000,
         generator: ConsiderDelayGenerator::Event,
         courier: CourierConfig {
@@ -968,8 +977,17 @@ fn no_dex_event7_delay_entry_respects_cancellation() {
         tick: 250,
     };
     let mut sfmt = Sfmt::new(0x7627_5c90);
-    let cancel = AtomicBool::new(true);
+    let cancel = Arc::new(AtomicBool::new(false));
+    let cancel_worker = cancel.clone();
+    let (started_tx, started_rx) = std::sync::mpsc::channel();
+    let canceller = std::thread::spawn(move || {
+        started_rx.recv().expect("search start signal");
+        std::thread::sleep(Duration::from_millis(2));
+        cancel_worker.store(true, Ordering::Release);
+    });
+
     let started = std::time::Instant::now();
+    started_tx.send(()).expect("start cancellation timer");
     let result = consider_delay_landing_frame_cancelable(
         &delay,
         &mut status,
@@ -977,9 +995,10 @@ fn no_dex_event7_delay_entry_respects_cancellation() {
         &mut sfmt,
         2,
         100_000_000,
-        Some(&cancel),
+        Some(cancel.as_ref()),
     );
     let elapsed = started.elapsed();
+    canceller.join().expect("cancellation worker");
 
     assert!(result.is_err_and(|error| error.contains("キャンセル")));
     assert!(
@@ -989,7 +1008,7 @@ fn no_dex_event7_delay_entry_respects_cancellation() {
 }
 
 #[test]
-fn no_dex_frame1_search_respects_preexisting_cancellation() {
+fn no_dex_frame1_search_cancels_through_the_full_candidate_path() {
     let seed = 0xDE16_5D10;
     let config = TimeleapConfig {
         seed,
@@ -1029,22 +1048,29 @@ fn no_dex_frame1_search_respects_preexisting_cancellation() {
         crate::domain::timing::DEFAULT_FPS,
     );
     let timeline_start = TimeleapTimelineStart::initial(config.start_frame, config.models);
-    // Cancellation is pre-requested here so this test is deterministic across
-    // runner speeds. Mid-operation cancellation is covered by the dedicated
-    // cancellation-path tests elsewhere in the suite.
-    let cancel = AtomicBool::new(true);
+    let cancel = Arc::new(AtomicBool::new(false));
+    let cancel_worker = cancel.clone();
+    let (started_tx, started_rx) = std::sync::mpsc::channel();
+    let canceller = std::thread::spawn(move || {
+        started_rx.recv().expect("search start signal");
+        std::thread::sleep(Duration::from_millis(20));
+        cancel_worker.store(true, Ordering::Release);
+    });
+
     let started = std::time::Instant::now();
+    started_tx.send(()).expect("start cancellation timer");
     let result = search_candidates_from_timeline_with_stats(
         &config,
         &timeline_start,
         0,
         &cache,
-        Some(&cancel),
+        Some(cancel.as_ref()),
         true,
         Some(&delay),
         true,
     );
     let elapsed = started.elapsed();
+    canceller.join().expect("cancellation worker");
 
     assert!(result.is_err_and(|error| error.contains("キャンセル")));
     assert!(
@@ -2709,8 +2735,8 @@ fn shared_tick_start_scan_matches_direct_fixed_symbol_oracle() {
 }
 
 #[test]
-#[ignore = "30-60 second Frame1-range Consider Delay benchmark"]
-fn benchmark_consider_delay_scan_for_wide_frame1_window() {
+#[ignore = "Release benchmark for realistic slow Frame1 search routes"]
+fn benchmark_realistic_frame1_search_routes() {
     use crate::domain::fixed_rng_catalog::StationaryDelayType as DelayType;
 
     let seed = 0x6a31_9d27;
@@ -2722,26 +2748,122 @@ fn benchmark_consider_delay_scan_for_wide_frame1_window() {
         crate::domain::timing::DEFAULT_FPS,
     )
     .expect("generate wide-search cache");
-    let config = TimeleapConfig {
-        seed,
-        start_frame: 50_000,
-        target_frame: target,
-        models: 15,
-        min_frame1_elapsed_ticks: 900,
-        max_frame1_elapsed_ticks: 1_800,
-        mode: TimeleapMode::Menu,
-        is_boy: true,
-        handoff_range_frames: 0,
-        courier: CourierConfig::default(),
-    };
-    let delay = ConsiderDelayConfig {
-        delay_frames: 0,
-        generator: ConsiderDelayGenerator::FixedSymbol(DelayType::FirstKartana),
-        courier: CourierConfig::default(),
-    };
-    let start = TimeleapTimelineStart::initial(config.start_frame, config.models);
+    // Values and NPC counts follow 3DSRNGTool Gen7/PKM7.cs and the matching
+    // Rust preset catalog. NPC counts are user-facing; `models` includes the
+    // player's implicit model, so every scenario uses NPC + 1.
+    let scenarios = [
+        ("First Nihilego", 1_usize, 702_i64, DelayType::FirstNihilego),
+        (
+            "First Buzzwole",
+            1_usize,
+            1_654_i64,
+            DelayType::FirstBuzzwole,
+        ),
+        ("First Pheromosa", 1, 150, DelayType::FirstPheromosa),
+        ("First Xurkitree", 1, 958, DelayType::FirstXurkitree),
+        ("First Celesteela", 1, 1_170, DelayType::FirstCelesteela),
+        ("First Kartana", 1, 1_618, DelayType::FirstKartana),
+        ("First Guzzlord", 1, 968, DelayType::FirstGuzzlord),
+        ("SM Solgaleo", 6, 288, DelayType::SunMoonSolgaleo),
+        ("SM Lunala", 6, 282, DelayType::SunMoonLunala),
+        ("Solgaleo", 8, 166, DelayType::Solgaleo),
+        ("Movie Pikachu", 15, 20, DelayType::Normal),
+    ];
 
-    for parallelize_consider_delay in [false, true] {
+    for (label, npc_count, delay_frames, delay_type) in scenarios {
+        let config = TimeleapConfig {
+            seed,
+            start_frame: 50_000,
+            target_frame: target,
+            models: npc_count + 1,
+            min_frame1_elapsed_ticks: 0,
+            max_frame1_elapsed_ticks: 1_800,
+            mode: TimeleapMode::Menu,
+            is_boy: true,
+            handoff_range_frames: 0,
+            courier: CourierConfig::default(),
+        };
+        let delay = ConsiderDelayConfig {
+            delay_frames,
+            generator: ConsiderDelayGenerator::FixedSymbol(delay_type),
+            courier: CourierConfig::default(),
+        };
+        let start = TimeleapTimelineStart::initial(config.start_frame, config.models);
+
+        for (window, min_tick) in [("30-60s", 900_i64), ("0-60s", 0_i64)] {
+            let mut window_config = config.clone();
+            window_config.min_frame1_elapsed_ticks = min_tick;
+            let started = std::time::Instant::now();
+            let (groups, stats) = search_candidates_from_timeline_with_stats(
+                &window_config,
+                &start,
+                0,
+                &cache,
+                None,
+                true,
+                Some(&delay),
+                true,
+            )
+            .expect("search realistic production Frame1 range");
+            let elapsed = started.elapsed();
+            let rows = groups
+                .iter()
+                .map(|group| group.candidates.len())
+                .sum::<usize>();
+
+            eprintln!(
+                "route={label}, NPC={npc_count}, models={}, delay={delay_frames}F/type={delay_type:?}, window={window}, elapsed={elapsed:?}, normal_ticks={}, scope_ticks={}, tested={}, core_origins={}, boundary_origins={}, boundary_probes={}, merged_timelines={}, candidate_ticks={}, frame1_to_a_ticks={}, a_window_ticks={}, enumerate={}us, prep_snapshot={}us, prep_wall={}us, A_search={}us, restore={}us, grouping={}us, event_bound={}us/{}outputs, scan_cache_states={}, input_suffix_states={}, output_rows={rows}",
+                config.models,
+                stats.normal_ticks_scanned,
+                stats.scope_resolution_ticks,
+                stats.candidates_tested,
+                stats.core_frame1_origin_ticks,
+                stats.boundary_frame1_origin_ticks,
+                stats.boundary_probe_ticks,
+                stats.merged_timeline_work_items,
+                stats.candidate_ticks_simulated,
+                stats.frame1_to_a_ticks_simulated,
+                stats.a_window_ticks_simulated,
+                stats.frame1_enumeration_micros,
+                stats.candidate_snapshot_micros,
+                stats.candidate_preparation_wall_micros,
+                stats.a_input_search_micros,
+                stats.candidate_restore_micros,
+                stats.candidate_grouping_micros,
+                stats.event_generation_bound_micros,
+                stats.event_generation_max_outputs,
+                stats.consider_delay_scan_cached_states,
+                stats.shared_consider_delay_input_suffix_states,
+            );
+        }
+    }
+
+    // Reproduce the earlier, physically impossible First Kartana benchmark to
+    // isolate the two incorrect inputs that shaped its ~10-second result.
+    // These controls are diagnostic only and are not considered realistic.
+    for (label, models, delay_frames) in [
+        ("legacy invalid models15 (NPC14) + Delay0", 15_usize, 0_i64),
+        ("invalid Delay0 only, NPC1", 2, 0),
+        ("invalid models15 (NPC14) only, Delay1618", 15, 1_618),
+    ] {
+        let config = TimeleapConfig {
+            seed,
+            start_frame: 50_000,
+            target_frame: target,
+            models,
+            min_frame1_elapsed_ticks: 0,
+            max_frame1_elapsed_ticks: 1_800,
+            mode: TimeleapMode::Menu,
+            is_boy: true,
+            handoff_range_frames: 0,
+            courier: CourierConfig::default(),
+        };
+        let delay = ConsiderDelayConfig {
+            delay_frames,
+            generator: ConsiderDelayGenerator::FixedSymbol(DelayType::FirstKartana),
+            courier: CourierConfig::default(),
+        };
+        let start = TimeleapTimelineStart::initial(config.start_frame, config.models);
         let started = std::time::Instant::now();
         let (groups, stats) = search_candidates_from_timeline_with_stats(
             &config,
@@ -2751,24 +2873,735 @@ fn benchmark_consider_delay_scan_for_wide_frame1_window() {
             None,
             true,
             Some(&delay),
-            parallelize_consider_delay,
+            true,
         )
-        .expect("search candidate range");
+        .expect("run First Kartana diagnostic control");
         let elapsed = started.elapsed();
+        let rows = groups
+            .iter()
+            .map(|group| group.candidates.len())
+            .sum::<usize>();
 
-        assert!(stats.candidates_tested >= 900);
         eprintln!(
-            "Frame1 window=30-60s, models=15, target={target}, parallelize={parallelize_consider_delay}: elapsed={elapsed:?}, candidate_ticks={}, merge_hits={}, A_scan_cache_states={}, input_result_hits={}, input_suffix_hits={}, shared_suffix_states={}, shared_suffix_peak_mib={}, output_candidates={}",
+            "diagnostic={label}, models={}, window=0-60s, elapsed={elapsed:?}, tested={}, merged_timelines={}, candidate_ticks={}, frame1_to_a_ticks={}, a_window_ticks={}, enumerate={}us, prep_wall={}us, A_search={}us, restore={}us, grouping={}us, output_rows={rows}",
+            config.models,
+            stats.candidates_tested,
+            stats.merged_timeline_work_items,
             stats.candidate_ticks_simulated,
-            stats.merge_hits,
-            stats.consider_delay_scan_cached_states,
-            stats.shared_consider_delay_input_result_hits,
-            stats.shared_consider_delay_input_suffix_hits,
-            stats.shared_consider_delay_input_suffix_states,
-            stats.shared_consider_delay_input_suffix_peak_bytes / (1024 * 1024),
-            groups.iter().map(|group| group.candidates.len()).sum::<usize>()
+            stats.frame1_to_a_ticks_simulated,
+            stats.a_window_ticks_simulated,
+            stats.frame1_enumeration_micros,
+            stats.candidate_preparation_wall_micros,
+            stats.a_input_search_micros,
+            stats.candidate_restore_micros,
+            stats.candidate_grouping_micros,
         );
     }
+}
+
+#[test]
+#[ignore = "Release benchmark for seconds-range runtime capacity"]
+fn benchmark_seconds_range_runtime_capacity() {
+    use crate::domain::fixed_rng_catalog::StationaryDelayType as DelayType;
+
+    let seed = 0x6a31_9d27;
+    let start_frame = 50_000;
+    // Keep TargetFrame far beyond the largest tested seconds window so the
+    // origin iterator cannot hide its cost by stopping at the target.
+    let target = 1_000_000;
+    let cache = crate::domain::rng::generate_observation_cache(
+        seed,
+        0..=target + 311,
+        target + 311,
+        crate::domain::timing::DEFAULT_FPS,
+    )
+    .expect("generate seconds-capacity benchmark cache");
+    let scenarios = [
+        ("First Kartana", 1_usize, 1_618_i64, DelayType::FirstKartana),
+        (
+            "First Buzzwole",
+            1_usize,
+            1_654_i64,
+            DelayType::FirstBuzzwole,
+        ),
+        ("Movie Pikachu", 15, 20, DelayType::Normal),
+    ];
+    let upper_seconds = [30_i64, 60, 120, 300, 600, 900];
+    let benchmark_started = std::time::Instant::now();
+
+    'routes: for (label, npc_count, delay_frames, delay_type) in scenarios {
+        let models = npc_count + 1;
+        let start = TimeleapTimelineStart::initial(start_frame, models);
+        for seconds in upper_seconds {
+            let config = TimeleapConfig {
+                seed,
+                start_frame,
+                target_frame: target,
+                models,
+                min_frame1_elapsed_ticks: 0,
+                max_frame1_elapsed_ticks: (seconds + 1) * 30 - 1,
+                mode: TimeleapMode::Menu,
+                is_boy: true,
+                handoff_range_frames: 0,
+                courier: CourierConfig::default(),
+            };
+            let delay = ConsiderDelayConfig {
+                delay_frames,
+                generator: ConsiderDelayGenerator::FixedSymbol(delay_type),
+                courier: CourierConfig::default(),
+            };
+            let started = std::time::Instant::now();
+            let (groups, stats) = search_candidates_from_timeline_with_stats(
+                &config,
+                &start,
+                0,
+                &cache,
+                None,
+                true,
+                Some(&delay),
+                true,
+            )
+            .expect("search seconds-capacity range");
+            let elapsed = started.elapsed();
+            let rows = groups
+                .iter()
+                .map(|group| group.candidates.len())
+                .sum::<usize>();
+
+            eprintln!(
+                "capacity_route={label}, NPC={npc_count}, models={models}, delay={delay_frames}F/type={delay_type:?}, seconds=0-{seconds}, max_tick={}, elapsed={elapsed:?}, normal_ticks={}, tested={}, merged_timelines={}, candidate_ticks={}, frame1_to_a_ticks={}, a_window_ticks={}, enumerate={}us, prep_wall={}us, A_search={}us, output_rows={rows}",
+                config.max_frame1_elapsed_ticks,
+                stats.normal_ticks_scanned,
+                stats.candidates_tested,
+                stats.merged_timeline_work_items,
+                stats.candidate_ticks_simulated,
+                stats.frame1_to_a_ticks_simulated,
+                stats.a_window_ticks_simulated,
+                stats.frame1_enumeration_micros,
+                stats.candidate_preparation_wall_micros,
+                stats.a_input_search_micros,
+            );
+
+            if elapsed >= std::time::Duration::from_secs(30) {
+                eprintln!("capacity_route={label}, stopping range sweep after reaching the 30-second budget");
+                break 'routes;
+            }
+            if benchmark_started.elapsed() >= std::time::Duration::from_secs(50) {
+                eprintln!("stopping range sweep after the 50-second measurement budget");
+                break 'routes;
+            }
+        }
+    }
+}
+
+#[test]
+#[ignore = "Release benchmark for the 30-second boundary in both Frame1 filter modes"]
+fn benchmark_search_time_boundaries_by_filter_mode() {
+    use crate::domain::fixed_rng_catalog::StationaryDelayType as DelayType;
+
+    let seed = 0x6a31_9d27;
+    let start_frame = 50_000;
+    let target_margin = 500_000;
+    let seconds_upper_bound = 5_000_i64;
+    let frame1_upper_bound = start_frame + 1_000_000;
+    let scenarios = [
+        ("First Kartana", 1_usize, 1_618_i64, DelayType::FirstKartana),
+        (
+            "First Buzzwole",
+            1_usize,
+            1_654_i64,
+            DelayType::FirstBuzzwole,
+        ),
+        ("Movie Pikachu", 15, 20, DelayType::Normal),
+    ];
+
+    let frame_after_elapsed_ticks = |models: usize, ticks: i64| {
+        let mut sfmt = Sfmt::new(seed);
+        for _ in 0..start_frame {
+            sfmt.next_u64();
+        }
+        let mut status = TimeleapStatus::new(models);
+        let mut cursor = Cursor {
+            frame: start_frame,
+            sfmt_position: start_frame,
+            tick: 0,
+        };
+        for _ in 0..ticks {
+            advance_one_tick_without_blink_list(&mut status, &mut cursor, &mut sfmt);
+        }
+        cursor.frame
+    };
+
+    // Pick a TargetFrame beyond the largest candidate origin in each mode.
+    // This keeps the full entered range in scope while avoiding an arbitrary
+    // fixed TargetFrame that can silently truncate the benchmark.
+    let max_seconds_tick = (seconds_upper_bound + 1) * 30 - 1;
+    let max_seconds_origin = scenarios
+        .iter()
+        .map(|(_, npc_count, _, _)| frame_after_elapsed_ticks(npc_count + 1, max_seconds_tick))
+        .max()
+        .unwrap();
+    let seconds_target = max_seconds_origin + target_margin;
+    let frame1_target = frame1_upper_bound + target_margin;
+    let max_target = seconds_target.max(frame1_target);
+    let cache = crate::domain::rng::generate_observation_cache(
+        seed,
+        0..=max_target + 10_000,
+        max_target + 10_000,
+        crate::domain::timing::DEFAULT_FPS,
+    )
+    .expect("generate boundary benchmark cache");
+    for (label, npc_count, delay_frames, delay_type) in scenarios {
+        let models = npc_count + 1;
+        let start = TimeleapTimelineStart::initial(start_frame, models);
+        eprintln!("boundary benchmark route={label}, NPC={npc_count}, models={models}");
+        for seconds in [seconds_upper_bound] {
+            let max_tick = (seconds + 1) * 30 - 1;
+            let last_origin = frame_after_elapsed_ticks(models, max_tick);
+            let target = seconds_target;
+            let config = TimeleapConfig {
+                seed,
+                start_frame,
+                target_frame: target,
+                models,
+                min_frame1_elapsed_ticks: 0,
+                max_frame1_elapsed_ticks: max_tick,
+                mode: TimeleapMode::Menu,
+                is_boy: true,
+                handoff_range_frames: 0,
+                courier: CourierConfig::default(),
+            };
+            let delay = ConsiderDelayConfig {
+                delay_frames,
+                generator: ConsiderDelayGenerator::FixedSymbol(delay_type),
+                courier: CourierConfig::default(),
+            };
+            let started = std::time::Instant::now();
+            let result = search_candidates_from_timeline_with_stats(
+                &config,
+                &start,
+                0,
+                &cache,
+                None,
+                true,
+                Some(&delay),
+                true,
+            );
+            let elapsed = started.elapsed();
+            let (groups, stats) = match result {
+                Ok(result) => result,
+                Err(error) => {
+                    eprintln!(
+                        "boundary=seconds, route={label}, NPC={npc_count}, models={models}, range=0-{seconds}s, target={target}, elapsed={elapsed:?}, search_error={error}"
+                    );
+                    continue;
+                }
+            };
+            let rows = groups
+                .iter()
+                .map(|group| group.candidates.len())
+                .sum::<usize>();
+            eprintln!(
+                "boundary=seconds, route={label}, NPC={npc_count}, models={models}, delay={delay_frames}F/type={delay_type:?}, range=0-{seconds}s, max_tick={max_tick}, last_origin={last_origin}, target={target}, elapsed={elapsed:?}, scanned={}, merged_timelines={}, candidate_ticks={}, a_window_ticks={}, enumerate={}us, prep_wall={}us, A_search={}us, rows={rows}",
+                stats.normal_ticks_scanned,
+                stats.merged_timeline_work_items,
+                stats.candidate_ticks_simulated,
+                stats.a_window_ticks_simulated,
+                stats.frame1_enumeration_micros,
+                stats.candidate_preparation_wall_micros,
+                stats.a_input_search_micros,
+            );
+            if elapsed >= std::time::Duration::from_secs(30) {
+                eprintln!("stopping seconds measurements at the first >=30-second result");
+                break;
+            }
+        }
+
+        for frame1_max in [frame1_upper_bound] {
+            let target = frame1_target;
+            let config = TimeleapConfig {
+                seed,
+                start_frame,
+                target_frame: target,
+                models,
+                min_frame1_elapsed_ticks: 0,
+                max_frame1_elapsed_ticks: 0,
+                mode: TimeleapMode::Menu,
+                is_boy: true,
+                handoff_range_frames: 0,
+                courier: CourierConfig::default(),
+            };
+            let delay = ConsiderDelayConfig {
+                delay_frames,
+                generator: ConsiderDelayGenerator::FixedSymbol(delay_type),
+                courier: CourierConfig::default(),
+            };
+            let started = std::time::Instant::now();
+            let result = search_candidates_from_timeline_with_frame1_filter(
+                &config,
+                &start,
+                0,
+                &cache,
+                None,
+                true,
+                Some(&delay),
+                true,
+                Some((start_frame, frame1_max)),
+            );
+            let elapsed = started.elapsed();
+            let (groups, stats) = match result {
+                Ok(result) => result,
+                Err(error) => {
+                    eprintln!(
+                        "boundary=Frame1, route={label}, NPC={npc_count}, models={models}, range={start_frame}-{frame1_max}F, target={target}, elapsed={elapsed:?}, search_error={error}"
+                    );
+                    break;
+                }
+            };
+            let rows = groups
+                .iter()
+                .map(|group| group.candidates.len())
+                .sum::<usize>();
+            eprintln!(
+                "boundary=Frame1, route={label}, NPC={npc_count}, models={models}, delay={delay_frames}F/type={delay_type:?}, range={start_frame}-{frame1_max}F, target={target}, target_margin={target_margin}, elapsed={elapsed:?}, scanned={}, merged_timelines={}, candidate_ticks={}, a_window_ticks={}, enumerate={}us, prep_wall={}us, A_search={}us, rows={rows}",
+                stats.normal_ticks_scanned,
+                stats.merged_timeline_work_items,
+                stats.candidate_ticks_simulated,
+                stats.a_window_ticks_simulated,
+                stats.frame1_enumeration_micros,
+                stats.candidate_preparation_wall_micros,
+                stats.a_input_search_micros,
+            );
+            if elapsed >= std::time::Duration::from_secs(30) {
+                eprintln!("stopping Frame1 measurements at the first >=30-second result");
+                break;
+            }
+        }
+    }
+}
+
+#[test]
+#[ignore = "Release benchmark isolating Frame1 range, Target distance, and memo-cache behavior"]
+fn benchmark_movie_pikachu_search_cost_factors() {
+    use crate::domain::fixed_rng_catalog::StationaryDelayType as DelayType;
+
+    let seed = 0x6a31_9d27;
+    let start_frame = 50_000_i64;
+    let models = 16_usize;
+    let seconds_max_tick = (5_000_i64 + 1) * 30 - 1;
+    let seconds_target = 2_436_021_i64;
+    let cache = crate::domain::rng::generate_observation_cache(
+        seed,
+        0..=seconds_target + 10_000,
+        seconds_target + 10_000,
+        crate::domain::timing::DEFAULT_FPS,
+    )
+    .expect("generate controlled search cache");
+    let timeline_start = TimeleapTimelineStart::initial(start_frame, models);
+    let delay = ConsiderDelayConfig {
+        delay_frames: 20,
+        generator: ConsiderDelayGenerator::FixedSymbol(DelayType::Normal),
+        courier: CourierConfig::default(),
+    };
+    let mut sfmt = Sfmt::new(seed);
+    for _ in 0..start_frame {
+        sfmt.next_u64();
+    }
+    let mut status = TimeleapStatus::new(models);
+    let mut cursor = Cursor {
+        frame: start_frame,
+        sfmt_position: start_frame,
+        tick: 0,
+    };
+    for _ in 0..seconds_max_tick {
+        advance_one_tick_without_blink_list(&mut status, &mut cursor, &mut sfmt);
+    }
+    let seconds_last_origin = cursor.frame;
+
+    let run_case = |label: &str, target: i64, frame1_max: i64, seconds_mode: bool| {
+        let config = TimeleapConfig {
+            seed,
+            start_frame,
+            target_frame: target,
+            models,
+            min_frame1_elapsed_ticks: 0,
+            max_frame1_elapsed_ticks: if seconds_mode { seconds_max_tick } else { 0 },
+            mode: TimeleapMode::Menu,
+            is_boy: true,
+            handoff_range_frames: 0,
+            courier: CourierConfig::default(),
+        };
+        let started = std::time::Instant::now();
+        let result = if seconds_mode {
+            search_candidates_from_timeline_with_stats(
+                &config,
+                &timeline_start,
+                0,
+                &cache,
+                None,
+                true,
+                Some(&delay),
+                true,
+            )
+        } else {
+            search_candidates_from_timeline_with_frame1_filter(
+                &config,
+                &timeline_start,
+                0,
+                &cache,
+                None,
+                true,
+                Some(&delay),
+                true,
+                Some((start_frame, frame1_max)),
+            )
+        };
+        let elapsed = started.elapsed();
+        match result {
+            Ok((groups, stats)) => {
+                let rows = groups
+                    .iter()
+                    .map(|group| group.candidates.len())
+                    .sum::<usize>();
+                eprintln!(
+                    "cost_factor={label}, range={}..{}F, target={target}, elapsed={elapsed:?}, rows={rows}, origin_ticks={}, snapshots={}, merged_timelines={}, single_tick_steps={}, frame1_to_a_steps={}, a_window_steps={}, enumerate={}us, prep_wall={}us, A_search={}us, merge_hits={}, prep_cache_hits={}, prep_cache_misses={}, prep_cache_bypasses={}, prep_cache_states={}, prep_cache_peak_bytes={}, input_cache_hits={}, input_cache_misses={}, input_cache_bypasses={}, input_cache_states={}, input_cache_peak_bytes={}",
+                    start_frame,
+                    if seconds_mode { seconds_last_origin } else { frame1_max },
+                    stats.normal_ticks_scanned,
+                    stats.post_event_snapshots,
+                    stats.merged_timeline_work_items,
+                    stats.candidate_ticks_simulated,
+                    stats.frame1_to_a_ticks_simulated,
+                    stats.a_window_ticks_simulated,
+                    stats.frame1_enumeration_micros,
+                    stats.candidate_preparation_wall_micros,
+                    stats.a_input_search_micros,
+                    stats.merge_hits,
+                    stats.shared_suffix_cache_hits,
+                    stats.shared_suffix_cache_misses,
+                    stats.shared_suffix_cache_bypasses,
+                    stats.shared_suffix_cache_states,
+                    stats.shared_cache_peak_bytes,
+                    stats.shared_consider_delay_input_suffix_hits,
+                    stats.shared_consider_delay_input_suffix_misses,
+                    stats.shared_consider_delay_input_suffix_bypasses,
+                    stats.shared_consider_delay_input_suffix_states,
+                    stats.shared_consider_delay_input_suffix_peak_bytes,
+                );
+            }
+            Err(error) => eprintln!(
+                "cost_factor={label}, range={}..{}F, target={target}, elapsed={elapsed:?}, search_error={error}",
+                start_frame,
+                if seconds_mode { seconds_last_origin } else { frame1_max },
+            ),
+        }
+    };
+
+    // Target-only sweep: keep the Frame1 range fixed while moving Target.
+    for (label, target) in [
+        ("target_500k_after_range", 1_550_000),
+        ("target_1386k_after_range", seconds_target),
+    ] {
+        run_case(label, target, 1_050_000, false);
+    }
+
+    // Range-only sweep: keep Target fixed while extending the absolute Frame1 cap.
+    for (label, frame1_max) in [
+        ("range_1250k", 1_300_000),
+        ("range_1500k", 1_550_000),
+        ("range_1750k", 1_800_000),
+    ] {
+        run_case(label, seconds_target, frame1_max, false);
+    }
+
+    // Match the same final candidate Frame and Target in both filter modes.
+    run_case(
+        "range_1886k_seconds",
+        seconds_target,
+        seconds_last_origin,
+        true,
+    );
+    run_case(
+        "range_1886k_absolute_frame1",
+        seconds_target,
+        seconds_last_origin,
+        false,
+    );
+}
+
+#[test]
+#[ignore = "Release benchmark comparing low and high absolute Frame1 windows of equal width"]
+fn benchmark_absolute_frame1_window_position() {
+    use crate::domain::fixed_rng_catalog::StationaryDelayType as DelayType;
+
+    let seed = 0x436f_7e6c;
+    let max_frame = crate::domain::rng::MAX_SFMT_FRAME;
+    let models = 16_usize;
+    let cache_started = std::time::Instant::now();
+    let cache = crate::domain::rng::generate_observation_cache(
+        seed,
+        0..=max_frame,
+        max_frame,
+        crate::domain::timing::DEFAULT_FPS,
+    )
+    .expect("generate SFMT cache once for both absolute ranges");
+    eprintln!("cache_generation_elapsed={:?}", cache_started.elapsed());
+
+    let cases = [
+        ("low_0_999k", 400_i64, 999_000_i64, 0_i64, 999_000_i64),
+        (
+            "high_49m_49_999k",
+            49_000_000_i64,
+            max_frame - 1_000,
+            49_000_000_i64,
+            max_frame - 1_000,
+        ),
+    ];
+    let delay = ConsiderDelayConfig {
+        delay_frames: 20,
+        generator: ConsiderDelayGenerator::FixedSymbol(DelayType::Normal),
+        courier: CourierConfig::default(),
+    };
+
+    for round in 0..3 {
+        let order = if round % 2 == 0 { [0, 1] } else { [1, 0] };
+        for index in order {
+            let (label, start_frame, target_frame, frame1_min, frame1_max) = cases[index];
+            let timeline_start = TimeleapTimelineStart::initial(start_frame, models);
+            let config = TimeleapConfig {
+                seed,
+                start_frame,
+                target_frame,
+                models,
+                min_frame1_elapsed_ticks: 0,
+                max_frame1_elapsed_ticks: 0,
+                mode: TimeleapMode::Menu,
+                is_boy: true,
+                handoff_range_frames: 0,
+                courier: CourierConfig::default(),
+            };
+
+            let started = std::time::Instant::now();
+            let (groups, stats) = search_candidates_from_timeline_with_frame1_filter(
+                &config,
+                &timeline_start,
+                0,
+                &cache,
+                None,
+                true,
+                Some(&delay),
+                true,
+                Some((frame1_min, frame1_max)),
+            )
+            .unwrap_or_else(|error| panic!("{label} round {round}: {error}"));
+            let elapsed = started.elapsed();
+            let rows = groups
+                .iter()
+                .map(|group| group.candidates.len())
+                .sum::<usize>();
+            eprintln!(
+                "absolute_frame1={label}, round={round}, start={start_frame}, target={target_frame}, window={frame1_min}..{frame1_max}, elapsed={elapsed:?}, rows={rows}, origin_ticks={}, snapshots={}, candidate_ticks={}, prep_wall={}us, A_search={}us, merged_timelines={}, cache_states={}",
+                stats.normal_ticks_scanned,
+                stats.post_event_snapshots,
+                stats.candidate_ticks_simulated,
+                stats.candidate_preparation_wall_micros,
+                stats.a_input_search_micros,
+                stats.merged_timeline_work_items,
+                stats.shared_suffix_cache_states,
+            );
+        }
+    }
+}
+
+#[test]
+#[ignore = "Release benchmark comparing Frame1 window offsets from one fixed source position"]
+fn benchmark_frame1_window_offset_from_fixed_source() {
+    use crate::domain::fixed_rng_catalog::StationaryDelayType as DelayType;
+
+    let seed = 0x436f_7e6c;
+    let start_frame = 400_i64;
+    let current_frame = 100_000_i64;
+    let current_tick = (current_frame - start_frame).div_euclid(2);
+    let target_frame = 49_999_000_i64;
+    let models = 16_usize;
+    let max_frame = crate::domain::rng::MAX_SFMT_FRAME;
+    let cache_started = std::time::Instant::now();
+    let cache = crate::domain::rng::generate_observation_cache(
+        seed,
+        0..=max_frame,
+        max_frame,
+        crate::domain::timing::DEFAULT_FPS,
+    )
+    .expect("generate SFMT cache once for both fixed-source ranges");
+    eprintln!(
+        "fixed_source_cache_generation_elapsed={:?}",
+        cache_started.elapsed()
+    );
+
+    let timeline_start = TimeleapTimelineStart::initial(start_frame, models);
+    let config = TimeleapConfig {
+        seed,
+        start_frame,
+        target_frame,
+        models,
+        min_frame1_elapsed_ticks: 0,
+        max_frame1_elapsed_ticks: 0,
+        mode: TimeleapMode::Menu,
+        is_boy: true,
+        handoff_range_frames: 0,
+        courier: CourierConfig::default(),
+    };
+    let delay = ConsiderDelayConfig {
+        delay_frames: 20,
+        generator: ConsiderDelayGenerator::FixedSymbol(DelayType::Normal),
+        courier: CourierConfig::default(),
+    };
+    let windows = [
+        ("low_0_999k", 0_i64, 999_000_i64),
+        ("high_49m_49_999k", 49_000_000_i64, 49_999_000_i64),
+    ];
+
+    for round in 0..3 {
+        let order = if round % 2 == 0 { [0, 1] } else { [1, 0] };
+        for index in order {
+            let (label, frame1_min, frame1_max) = windows[index];
+            let started = std::time::Instant::now();
+            match search_candidates_from_timeline_with_frame1_filter(
+                &config,
+                &timeline_start,
+                current_tick,
+                &cache,
+                None,
+                true,
+                Some(&delay),
+                true,
+                Some((frame1_min, frame1_max)),
+            ) {
+                Ok((groups, stats)) => {
+                    let elapsed = started.elapsed();
+                    let rows = groups
+                        .iter()
+                        .map(|group| group.candidates.len())
+                        .sum::<usize>();
+                    eprintln!(
+                        "fixed_source_frame1={label}, round={round}, source_start={start_frame}, current={current_frame}, target={target_frame}, window={frame1_min}..{frame1_max}, elapsed={elapsed:?}, rows={rows}, scope_ticks={}, scope_wall={}us, origin_ticks={}, candidate_ticks={}, candidate_prep_wall={}us, A_search={}us, snapshots={}, merges={}, cache_states={}",
+                        stats.scope_resolution_ticks,
+                        stats.scope_resolution_wall_micros,
+                        stats.normal_ticks_scanned,
+                        stats.candidate_ticks_simulated,
+                        stats.candidate_preparation_wall_micros,
+                        stats.a_input_search_micros,
+                        stats.post_event_snapshots,
+                        stats.merged_timeline_work_items,
+                        stats.shared_suffix_cache_states,
+                    );
+                }
+                Err(error) => {
+                    eprintln!(
+                        "fixed_source_frame1={label}, round={round}, source_start={start_frame}, current={current_frame}, target={target_frame}, window={frame1_min}..{frame1_max}, elapsed={:?}, result=error:{error}",
+                        started.elapsed(),
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+#[ignore = "Release benchmark comparing capped and unbounded Frame1 preparation cache"]
+fn benchmark_unbounded_preparation_cache_at_1936k() {
+    use crate::domain::fixed_rng_catalog::StationaryDelayType as DelayType;
+
+    let seed = 0x6a31_9d27;
+    let start_frame = 50_000_i64;
+    let target_frame = 2_436_021_i64;
+    let frame1_max = 1_936_021_i64;
+    let models = 16_usize;
+    let cache = crate::domain::rng::generate_observation_cache(
+        seed,
+        0..=target_frame + 10_000,
+        target_frame + 10_000,
+        crate::domain::timing::DEFAULT_FPS,
+    )
+    .expect("generate unbounded-cache benchmark cache");
+    let timeline_start = TimeleapTimelineStart::initial(start_frame, models);
+    let config = TimeleapConfig {
+        seed,
+        start_frame,
+        target_frame,
+        models,
+        min_frame1_elapsed_ticks: 0,
+        max_frame1_elapsed_ticks: 0,
+        mode: TimeleapMode::Menu,
+        is_boy: true,
+        handoff_range_frames: 0,
+        courier: CourierConfig::default(),
+    };
+    let delay = ConsiderDelayConfig {
+        delay_frames: 20,
+        generator: ConsiderDelayGenerator::FixedSymbol(DelayType::Normal),
+        courier: CourierConfig::default(),
+    };
+
+    let run = |label: &str, budget_bytes: Option<usize>| {
+        let started = std::time::Instant::now();
+        let result = if let Some(budget_bytes) = budget_bytes {
+            search_candidates_from_timeline_with_preparation_cache_budget(
+                &config,
+                &timeline_start,
+                0,
+                &cache,
+                None,
+                true,
+                Some(&delay),
+                true,
+                Some((start_frame, frame1_max)),
+                budget_bytes,
+            )
+        } else {
+            search_candidates_from_timeline_with_frame1_filter(
+                &config,
+                &timeline_start,
+                0,
+                &cache,
+                None,
+                true,
+                Some(&delay),
+                true,
+                Some((start_frame, frame1_max)),
+            )
+        }
+        .expect("run cache budget benchmark");
+        let elapsed = started.elapsed();
+        let rows = result
+            .0
+            .iter()
+            .map(|group| group.candidates.len())
+            .sum::<usize>();
+        eprintln!(
+            "cache_budget={label}, range={start_frame}..{frame1_max}F, target={target_frame}, elapsed={elapsed:?}, rows={rows}, origin_ticks={}, snapshots={}, merged_timelines={}, single_tick_steps={}, prep_wall={}us, A_search={}us, cache_hits={}, cache_misses={}, cache_bypasses={}, cache_states={}, estimated_cache_bytes={}",
+            result.1.normal_ticks_scanned,
+            result.1.post_event_snapshots,
+            result.1.merged_timeline_work_items,
+            result.1.candidate_ticks_simulated,
+            result.1.candidate_preparation_wall_micros,
+            result.1.a_input_search_micros,
+            result.1.shared_suffix_cache_hits,
+            result.1.shared_suffix_cache_misses,
+            result.1.shared_suffix_cache_bypasses,
+            result.1.shared_suffix_cache_states,
+            result.1.shared_cache_peak_bytes,
+        );
+        result
+    };
+
+    let capped = run("1GiB", Some(1024 * 1024 * 1024));
+    let production = run("production-default", None);
+    assert_eq!(
+        capped.0, production.0,
+        "cache budget must not change results"
+    );
+    assert_eq!(production.1.shared_suffix_cache_bypasses, 0);
 }
 
 #[test]

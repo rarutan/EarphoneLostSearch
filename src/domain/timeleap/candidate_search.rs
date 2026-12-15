@@ -27,8 +27,8 @@ use super::TimeleapMode;
 use super::{begin_model_rng_trace, finish_model_rng_trace, ModelRngEventKind};
 use super::{
     ConsiderDelayConfig, TimeleapConfig, TimeleapSearchFailure, TimeleapSearchKey,
-    TimeleapTimelineStart, MAX_CANDIDATES, MAX_CANDIDATE_REPLAY_TICKS, MAX_NORMAL_TIMELINE_TICKS,
-    MAX_PARALLEL_TIMELEAP_WORKERS, MAX_TIMELEAP_MEMO_CACHE_BYTES, MERGE_CHECK_SFMT_INTERVAL,
+    TimeleapTimelineStart, MAX_CANDIDATE_REPLAY_TICKS, MAX_NORMAL_TIMELINE_TICKS,
+    MAX_PARALLEL_TIMELEAP_WORKERS, MERGE_CHECK_SFMT_INTERVAL,
 };
 use rayon::prelude::{IntoParallelIterator, ParallelIterator};
 use std::collections::{HashMap, VecDeque};
@@ -41,9 +41,9 @@ use std::time::Duration;
 const GROUP_BOUNDARY_PROBE_CHUNK_TICKS: i64 = 256;
 const CANDIDATE_GROUP_CANCEL_INTERVAL: usize = 128;
 const CANDIDATE_PREPARATION_BATCH_SIZE: usize = 1_024;
-const MAX_SHARED_CONSIDER_DELAY_INPUT_CACHE_BYTES: usize = 128 * 1024 * 1024;
 const MAX_CACHED_CANDIDATE_RNG_VALUES: usize = 4 * 1024 * 1024;
 const CACHED_CANDIDATE_RNG_TAIL_VALUES: i64 = 260;
+pub(crate) const MAX_FRAME1_SEARCH_OUTPUT_ROWS: usize = 10_000;
 mod consider_delay;
 mod frame1_origins;
 mod frame1_range;
@@ -54,7 +54,7 @@ use frame1_origins::{
     ConsiderDelayCandidateInput, Frame1OriginQuery, Frame1OriginWindow,
 };
 use frame1_range::Frame1CandidateRange;
-use group_boundary_completion::{take_contiguous_prefix, take_contiguous_suffix};
+use group_boundary_completion::take_contiguous_suffix;
 
 #[cfg(test)]
 mod tests;
@@ -63,7 +63,7 @@ pub(crate) fn run_timeleap_candidate_search(
     key: &TimeleapSearchKey,
     cache: &ObservationCache,
     cancel: &AtomicBool,
-) -> Result<Vec<TimeleapCandidateGroup>, TimeleapSearchFailure> {
+) -> Result<TimeleapCandidateSearchOutput, TimeleapSearchFailure> {
     let required_end = key
         .config
         .target_frame
@@ -84,7 +84,7 @@ pub(crate) fn run_timeleap_candidate_search(
     if is_cancelled(Some(cancel)) {
         return Err(TimeleapSearchFailure::Cancelled);
     }
-    let groups = search_candidates_from_timeline_with_frame1_filter(
+    search_candidates_from_timeline_with_frame1_filter_and_grace(
         &key.config,
         &key.timeline_start,
         key.current_tick,
@@ -94,21 +94,26 @@ pub(crate) fn run_timeleap_candidate_search(
         key.consider_delay.as_ref(),
         true,
         key.frame1_filter,
+        key.grace_min,
+        key.target_grace_min,
     )
-    .map(|(groups, _)| groups)
+    .map(|(groups, stats)| TimeleapCandidateSearchOutput {
+        groups,
+        truncated: stats.result_truncated,
+    })
     .map_err(|message| {
         if is_cancelled(Some(cancel)) {
             TimeleapSearchFailure::Cancelled
         } else {
             TimeleapSearchFailure::Calculation(message)
         }
-    })?;
-    Ok(groups
-        .into_iter()
-        .filter(|group| {
-            group.grace_frames >= key.grace_min && group.target_grace_frames >= key.target_grace_min
-        })
-        .collect())
+    })
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct TimeleapCandidateSearchOutput {
+    pub groups: Vec<TimeleapCandidateGroup>,
+    pub truncated: bool,
 }
 
 /// Frame1入力値の前後にある通常Timeline上の到達可能Frameから、
@@ -299,7 +304,7 @@ pub(crate) fn timeleap_target_reachable_after_frame1(
         sfmt_position: candidate.post_sfmt_position,
         tick: candidate.post_tick,
     };
-    let mut status = candidate.post_status.clone();
+    let mut status = candidate.post_status.to_owned_status();
     let mut sfmt =
         cached_sfmt_at(cache, cursor.sfmt_position).map_err(TimeleapSearchFailure::Calculation)?;
     let mut suffixes = HashMap::new();
@@ -355,7 +360,7 @@ pub(super) fn push_frame1_event_candidate(
         pre_status,
         post_frame: candidate_cursor.frame,
         post_sfmt_position: candidate_cursor.sfmt_position,
-        post_status: candidate_status,
+        post_status: candidate_status.into(),
         target_inputs: vec![TimeleapTargetInput {
             frame: candidate_cursor.frame,
             tick: candidate_cursor.tick,
@@ -386,7 +391,7 @@ pub(crate) struct TimeleapCandidate {
     pub post_frame: i64,
     pub post_sfmt_position: i64,
     /// Immutable state shared by Frame1 origins restored from the same merged timeline.
-    pub post_status: TimeleapStatus,
+    pub post_status: CandidateStatusSnapshot,
     /// Consider Delay後に生成開始Frameへ着地できるA入力位置。
     pub target_inputs: Arc<[TimeleapTargetInput]>,
 }
@@ -395,15 +400,6 @@ pub(crate) struct TimeleapCandidate {
 pub(crate) struct TimeleapTargetInput {
     pub frame: i64,
     pub tick: i64,
-}
-
-impl TimeleapCandidate {
-    pub(crate) fn frame1_to_frame2_ticks(&self) -> i64 {
-        self.target_inputs
-            .get(self.target_inputs.len() / 2)
-            .map(|input| input.tick.saturating_sub(self.frame1_tick).max(0))
-            .unwrap_or_else(|| self.post_tick.saturating_sub(self.frame1_tick).max(0))
-    }
 }
 
 /// TimelineLeapだけが持つイベント状態。通常の孵化後観測のModelStatusへ
@@ -415,6 +411,74 @@ pub(crate) struct TimeleapStatus {
     pub fidget_cd: i32,
     pub is_boy: bool,
     pub raining: bool,
+}
+
+/// A candidate usually owns its post-event state. When several Frame1 origins
+/// restore the same merged landing, they share that immutable snapshot instead
+/// of cloning the model Vec for every origin.
+#[derive(Clone, Debug)]
+pub(crate) enum CandidateStatusSnapshot {
+    Owned(TimeleapStatus),
+    Shared(Arc<TimeleapStatus>),
+}
+
+impl PartialEq for CandidateStatusSnapshot {
+    fn eq(&self, other: &Self) -> bool {
+        self.as_status() == other.as_status()
+    }
+}
+
+impl Eq for CandidateStatusSnapshot {}
+
+impl CandidateStatusSnapshot {
+    pub(crate) fn as_status(&self) -> &TimeleapStatus {
+        match self {
+            Self::Owned(status) => status,
+            Self::Shared(status) => status,
+        }
+    }
+
+    pub(crate) fn to_owned_status(&self) -> TimeleapStatus {
+        match self {
+            Self::Owned(status) => status.clone(),
+            Self::Shared(status) => status.as_ref().clone(),
+        }
+    }
+}
+
+impl From<TimeleapStatus> for CandidateStatusSnapshot {
+    fn from(status: TimeleapStatus) -> Self {
+        Self::Owned(status)
+    }
+}
+
+impl std::ops::Deref for CandidateStatusSnapshot {
+    type Target = TimeleapStatus;
+
+    fn deref(&self) -> &Self::Target {
+        self.as_status()
+    }
+}
+
+impl std::ops::DerefMut for CandidateStatusSnapshot {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        match self {
+            Self::Owned(status) => status,
+            Self::Shared(status) => Arc::make_mut(status),
+        }
+    }
+}
+
+impl PartialEq<TimeleapStatus> for CandidateStatusSnapshot {
+    fn eq(&self, other: &TimeleapStatus) -> bool {
+        self.as_status() == other
+    }
+}
+
+impl PartialEq<CandidateStatusSnapshot> for TimeleapStatus {
+    fn eq(&self, other: &CandidateStatusSnapshot) -> bool {
+        self == other.as_status()
+    }
 }
 
 /// Timeleap固有の状態を通常Timelineへ継続するための状態。
@@ -435,6 +499,12 @@ impl From<&TimeleapStatus> for TimeleapContinuation {
             is_boy: status.is_boy,
             raining: status.raining,
         }
+    }
+}
+
+impl From<&CandidateStatusSnapshot> for TimeleapContinuation {
+    fn from(snapshot: &CandidateStatusSnapshot) -> Self {
+        Self::from(snapshot.as_status())
     }
 }
 
@@ -641,7 +711,7 @@ pub(crate) fn visit_matching_shift_continuations_cancelable(
         return Some(true);
     }
 
-    let mut status = candidate.post_status.clone();
+    let mut status = candidate.post_status.to_owned_status();
     let mut cursor = Cursor {
         frame: candidate.post_frame,
         sfmt_position: candidate.post_sfmt_position,
@@ -670,7 +740,7 @@ pub(crate) fn visit_matching_shift_continuations_cancelable(
                     continuation.post_frame = cursor.frame;
                     continuation.post_sfmt_position = cursor.sfmt_position;
                     continuation.post_tick = cursor.tick;
-                    continuation.post_status = status.clone();
+                    continuation.post_status = status.clone().into();
                     if !visit(continuation) {
                         return Some(false);
                     }
@@ -756,6 +826,412 @@ pub(super) struct MergedConsiderDelayTimeline {
     origins: Vec<Frame1CandidateOrigin>,
 }
 
+#[derive(Clone, Copy)]
+struct RelativeTargetInput {
+    frame: i64,
+    tick_offset: i64,
+}
+
+struct MergedConsiderDelayTimelineResult {
+    representative_scan_tick: i64,
+    share_landing_status: bool,
+    origins: Vec<Frame1CandidateOrigin>,
+    target_inputs: Vec<RelativeTargetInput>,
+    landing_cursor: Option<Cursor>,
+    landing_status: Option<Arc<TimeleapStatus>>,
+}
+
+#[derive(Clone, Copy)]
+struct RelativeTargetInterval {
+    start: RelativeTargetInput,
+    end: RelativeTargetInput,
+    representative: RelativeTargetInput,
+    len: usize,
+}
+
+#[derive(Clone, Copy)]
+struct TargetInputInterval {
+    start: TimeleapTargetInput,
+    end: TimeleapTargetInput,
+    representative: TimeleapTargetInput,
+    len: usize,
+}
+
+struct SortedDeferredOrigin {
+    frame1_tick: i64,
+    result_index: usize,
+    origin: Option<Frame1CandidateOrigin>,
+}
+
+fn append_relative_target_intervals(
+    result: &MergedConsiderDelayTimelineResult,
+    output: &mut Vec<RelativeTargetInterval>,
+) {
+    if result
+        .target_inputs
+        .windows(2)
+        .any(|pair| pair[0].tick_offset >= pair[1].tick_offset)
+    {
+        let mut inputs = result.target_inputs.clone();
+        inputs.sort_by_key(|input| input.tick_offset);
+        inputs.dedup_by_key(|input| input.tick_offset);
+        append_relative_input_intervals(&inputs, output);
+    } else {
+        append_relative_input_intervals(&result.target_inputs, output);
+    }
+}
+
+fn append_relative_input_intervals(
+    inputs: &[RelativeTargetInput],
+    output: &mut Vec<RelativeTargetInterval>,
+) {
+    let mut start = 0;
+    while start < inputs.len() {
+        let mut end = start + 1;
+        while end < inputs.len()
+            && inputs[end].tick_offset == inputs[end - 1].tick_offset.saturating_add(1)
+        {
+            end += 1;
+        }
+        output.push(RelativeTargetInterval {
+            start: inputs[start],
+            end: inputs[end - 1],
+            representative: inputs[start + (end - start) / 2],
+            len: end - start,
+        });
+        start = end;
+    }
+}
+
+fn group_deferred_timeline_results(
+    mut results: Vec<MergedConsiderDelayTimelineResult>,
+    grace_min: i64,
+    target_grace_min: i64,
+    max_rows: usize,
+    frame1_window: Option<(i64, i64)>,
+    cancel: Option<&AtomicBool>,
+) -> Result<(Vec<TimeleapCandidateGroup>, bool), String> {
+    let mut target_intervals = Vec::new();
+    let mut target_interval_offsets = Vec::with_capacity(results.len().saturating_add(1));
+    target_interval_offsets.push(0);
+    for result in &results {
+        append_relative_target_intervals(result, &mut target_intervals);
+        target_interval_offsets.push(target_intervals.len());
+    }
+    let origin_count = results
+        .iter()
+        .filter(|result| !result.target_inputs.is_empty())
+        .map(|result| result.origins.len())
+        .sum::<usize>();
+    let mut origins = Vec::with_capacity(origin_count);
+    for (result_index, result) in results.iter_mut().enumerate() {
+        if result.target_inputs.is_empty() {
+            continue;
+        }
+        let merged_origins = std::mem::take(&mut result.origins);
+        origins.extend(
+            merged_origins
+                .into_iter()
+                .map(|origin| SortedDeferredOrigin {
+                    frame1_tick: origin.frame1_tick,
+                    result_index,
+                    origin: Some(origin),
+                }),
+        );
+    }
+    origins.sort_by_key(|entry| entry.frame1_tick);
+
+    let mut output = Vec::with_capacity(max_rows.min(origin_count));
+    let mut coarse_start = 0;
+    while coarse_start < origins.len() {
+        if is_cancelled(cancel) {
+            return Err("Timeleap候補検索がキャンセルされました。".into());
+        }
+        let mut coarse_end = coarse_start + 1;
+        let mut coarse_tick_end = origins[coarse_start].frame1_tick;
+        while coarse_end < origins.len()
+            && origins[coarse_end].frame1_tick <= coarse_tick_end.saturating_add(1)
+        {
+            coarse_tick_end = origins[coarse_end].frame1_tick;
+            coarse_end += 1;
+        }
+
+        let mut run_start = coarse_start;
+        while run_start < coarse_end {
+            let mut run_end = run_start + 1;
+            while run_end < coarse_end
+                && origins[run_end].frame1_tick
+                    == origins[run_end - 1].frame1_tick.saturating_add(1)
+            {
+                run_end += 1;
+            }
+            let (frame1_start, frame1_tick_start, frame1_end, frame1_tick_end) = {
+                let first = origins[run_start]
+                    .origin
+                    .as_ref()
+                    .expect("deferred origin is present before materialization");
+                let last = origins[run_end - 1]
+                    .origin
+                    .as_ref()
+                    .expect("deferred origin is present before materialization");
+                (
+                    first.frame1,
+                    first.frame1_tick,
+                    last.frame1,
+                    last.frame1_tick,
+                )
+            };
+            let grace_frames = frame1_tick_end
+                .saturating_sub(frame1_tick_start)
+                .saturating_add(1)
+                .saturating_mul(2);
+            let intersects_window = frame1_window
+                .is_none_or(|(start, end)| frame1_tick_start < end && frame1_tick_end >= start);
+
+            if grace_frames >= grace_min && intersects_window {
+                for origin_index in run_start..run_end {
+                    if origin_index % CANDIDATE_GROUP_CANCEL_INTERVAL == 0 && is_cancelled(cancel) {
+                        return Err("Timeleap候補検索がキャンセルされました。".into());
+                    }
+                    let result_index = origins[origin_index].result_index;
+                    let intervals = &target_intervals[target_interval_offsets[result_index]
+                        ..target_interval_offsets[result_index + 1]];
+                    if !intervals.iter().any(|interval| {
+                        interval
+                            .len
+                            .try_into()
+                            .unwrap_or(i64::MAX)
+                            .saturating_mul(2)
+                            >= target_grace_min
+                    }) {
+                        continue;
+                    }
+                    if output.len() >= max_rows {
+                        return Ok((output, true));
+                    }
+
+                    let origin = origins[origin_index]
+                        .origin
+                        .take()
+                        .expect("deferred origin is taken once after passing grace");
+                    let scan_start_tick = origin.scan_start_tick;
+                    let Some(candidate) =
+                        materialize_deferred_candidate(&results[result_index], origin)
+                    else {
+                        continue;
+                    };
+
+                    for interval in intervals.iter().copied().filter(|interval| {
+                        interval
+                            .len
+                            .try_into()
+                            .unwrap_or(i64::MAX)
+                            .saturating_mul(2)
+                            >= target_grace_min
+                    }) {
+                        if output.len() >= max_rows {
+                            return Ok((output, true));
+                        }
+                        let start = TimeleapTargetInput {
+                            frame: interval.start.frame,
+                            tick: scan_start_tick.saturating_add(interval.start.tick_offset),
+                        };
+                        let end = TimeleapTargetInput {
+                            frame: interval.end.frame,
+                            tick: scan_start_tick.saturating_add(interval.end.tick_offset),
+                        };
+                        let representative = TimeleapTargetInput {
+                            frame: interval.representative.frame,
+                            tick: scan_start_tick
+                                .saturating_add(interval.representative.tick_offset),
+                        };
+                        output.push(TimeleapCandidateGroup {
+                            frame1_start,
+                            frame1_end,
+                            frame1_tick_start,
+                            frame1_tick_end,
+                            representative_frame1: candidate.frame1,
+                            frame2_ticks: representative.tick.saturating_sub(candidate.frame1_tick),
+                            grace_frames,
+                            target_frame_start: start.frame,
+                            target_frame_end: end.frame,
+                            target_tick_start: start.tick,
+                            target_tick_end: end.tick,
+                            representative_target_frame: representative.frame,
+                            target_grace_frames: interval
+                                .len
+                                .try_into()
+                                .unwrap_or(i64::MAX)
+                                .saturating_mul(2),
+                            candidates: smallvec::smallvec![candidate.clone()],
+                        });
+                    }
+                }
+            }
+            run_start = run_end;
+        }
+        coarse_start = coarse_end;
+    }
+    Ok((output, false))
+}
+
+fn defer_shared_timeline_result(
+    representative_scan_tick: i64,
+    origins: Vec<Frame1CandidateOrigin>,
+    hits: Vec<ConsiderDelayHit>,
+) -> MergedConsiderDelayTimelineResult {
+    let representative = hits.get(hits.len() / 2);
+    MergedConsiderDelayTimelineResult {
+        representative_scan_tick,
+        share_landing_status: origins.len() > 1,
+        origins,
+        target_inputs: hits
+            .iter()
+            .map(|hit| RelativeTargetInput {
+                frame: hit.input_cursor.frame,
+                tick_offset: hit
+                    .input_cursor
+                    .tick
+                    .saturating_sub(representative_scan_tick),
+            })
+            .collect(),
+        landing_cursor: representative.map(|hit| hit.landing_cursor),
+        landing_status: representative.map(|hit| Arc::new(hit.landing_status.clone())),
+    }
+}
+
+fn materialize_deferred_candidate(
+    result: &MergedConsiderDelayTimelineResult,
+    origin: Frame1CandidateOrigin,
+) -> Option<TimeleapCandidate> {
+    let landing_cursor = result.landing_cursor?;
+    let landing_status = result.landing_status.as_ref()?;
+    if result.target_inputs.is_empty() {
+        return None;
+    }
+    let post_status = if result.share_landing_status {
+        CandidateStatusSnapshot::Shared(Arc::clone(landing_status))
+    } else {
+        CandidateStatusSnapshot::Owned(landing_status.as_ref().clone())
+    };
+    Some(TimeleapCandidate {
+        frame1: origin.frame1,
+        frame1_tick: origin.frame1_tick,
+        post_tick: origin.scan_start_tick.saturating_add(
+            landing_cursor
+                .tick
+                .saturating_sub(result.representative_scan_tick),
+        ),
+        grace_frames: 0,
+        pre_frame: origin.pre_frame,
+        pre_sfmt_position: origin.pre_sfmt_position,
+        pre_status: origin.pre_status,
+        post_frame: landing_cursor.frame,
+        post_sfmt_position: landing_cursor.sfmt_position,
+        post_status,
+        target_inputs: result
+            .target_inputs
+            .iter()
+            .map(|hit| TimeleapTargetInput {
+                frame: hit.frame,
+                tick: origin.scan_start_tick.saturating_add(hit.tick_offset),
+            })
+            .collect::<Vec<_>>()
+            .into(),
+    })
+}
+
+struct DeferredBoundaryCandidates {
+    results: Vec<MergedConsiderDelayTimelineResult>,
+    connected_ticks: u64,
+    reaches_chunk_edge: bool,
+}
+
+fn has_hit_origin_at_tick(results: &[MergedConsiderDelayTimelineResult], tick: i64) -> bool {
+    results.iter().any(|result| {
+        !result.target_inputs.is_empty()
+            && result
+                .origins
+                .iter()
+                .any(|origin| origin.frame1_tick == tick)
+    })
+}
+
+fn take_deferred_contiguous_edge(
+    mut results: Vec<MergedConsiderDelayTimelineResult>,
+    chunk: Frame1CandidateRange,
+    from_start: bool,
+) -> DeferredBoundaryCandidates {
+    if chunk.is_empty() {
+        return DeferredBoundaryCandidates {
+            results: Vec::new(),
+            connected_ticks: 0,
+            reaches_chunk_edge: false,
+        };
+    }
+    let mut ticks = results
+        .iter()
+        .filter(|result| !result.target_inputs.is_empty())
+        .flat_map(|result| result.origins.iter().map(|origin| origin.frame1_tick))
+        .filter(|tick| chunk.contains(*tick))
+        .collect::<Vec<_>>();
+    ticks.sort_unstable();
+    ticks.dedup();
+    let connected_range = if from_start {
+        if ticks.first().copied() != Some(chunk.start_tick) {
+            None
+        } else {
+            let mut end = chunk.start_tick.saturating_add(1);
+            for tick in ticks.into_iter().skip(1) {
+                if tick != end {
+                    break;
+                }
+                end = end.saturating_add(1);
+            }
+            Some((chunk.start_tick, end))
+        }
+    } else {
+        let expected_last = chunk.end_tick.saturating_sub(1);
+        if ticks.last().copied() != Some(expected_last) {
+            None
+        } else {
+            let mut start = expected_last;
+            for tick in ticks.into_iter().rev().skip(1) {
+                if tick != start.saturating_sub(1) {
+                    break;
+                }
+                start = start.saturating_sub(1);
+            }
+            Some((start, chunk.end_tick))
+        }
+    };
+    let Some((connected_start, connected_end)) = connected_range else {
+        return DeferredBoundaryCandidates {
+            results: Vec::new(),
+            connected_ticks: 0,
+            reaches_chunk_edge: false,
+        };
+    };
+    for result in &mut results {
+        let has_hits = !result.target_inputs.is_empty();
+        result.origins.retain(|origin| {
+            has_hits && (connected_start..connected_end).contains(&origin.frame1_tick)
+        });
+        result.share_landing_status = result.origins.len() > 1;
+    }
+    results.retain(|result| !result.origins.is_empty());
+    DeferredBoundaryCandidates {
+        results,
+        connected_ticks: connected_end.saturating_sub(connected_start) as u64,
+        reaches_chunk_edge: if from_start {
+            connected_end == chunk.end_tick
+        } else {
+            connected_start == chunk.start_tick
+        },
+    }
+}
+
+#[cfg(test)]
 pub(super) fn restore_shared_timeline_result(
     origins: Vec<Frame1CandidateOrigin>,
     representative_scan_tick: i64,
@@ -765,36 +1241,53 @@ pub(super) fn restore_shared_timeline_result(
     let Some(representative) = representative else {
         return Vec::new();
     };
+    let mut owned_landing_status = Some(representative.landing_status.clone());
+    let shared_landing_status = if origins.len() > 1 {
+        owned_landing_status.take().map(Arc::new)
+    } else {
+        None
+    };
     origins
         .into_iter()
-        .map(|origin| TimeleapCandidate {
-            frame1: origin.frame1,
-            frame1_tick: origin.frame1_tick,
-            post_tick: origin.scan_start_tick.saturating_add(
-                representative
-                    .landing_cursor
-                    .tick
-                    .saturating_sub(representative_scan_tick),
-            ),
-            grace_frames: 0,
-            pre_frame: origin.pre_frame,
-            pre_sfmt_position: origin.pre_sfmt_position,
-            pre_status: origin.pre_status,
-            post_frame: representative.landing_cursor.frame,
-            post_sfmt_position: representative.landing_cursor.sfmt_position,
-            post_status: representative.landing_status.clone(),
-            target_inputs: hits
-                .iter()
-                .map(|hit| TimeleapTargetInput {
-                    frame: hit.input_cursor.frame,
-                    tick: origin.scan_start_tick.saturating_add(
-                        hit.input_cursor
-                            .tick
-                            .saturating_sub(representative_scan_tick),
-                    ),
+        .map(|origin| {
+            let post_status = shared_landing_status
+                .as_ref()
+                .map(|status| CandidateStatusSnapshot::Shared(Arc::clone(status)))
+                .or_else(|| {
+                    owned_landing_status
+                        .take()
+                        .map(CandidateStatusSnapshot::Owned)
                 })
-                .collect::<Vec<_>>()
-                .into(),
+                .expect("a restored candidate has an owned or shared landing status");
+            TimeleapCandidate {
+                frame1: origin.frame1,
+                frame1_tick: origin.frame1_tick,
+                post_tick: origin.scan_start_tick.saturating_add(
+                    representative
+                        .landing_cursor
+                        .tick
+                        .saturating_sub(representative_scan_tick),
+                ),
+                grace_frames: 0,
+                pre_frame: origin.pre_frame,
+                pre_sfmt_position: origin.pre_sfmt_position,
+                pre_status: origin.pre_status,
+                post_frame: representative.landing_cursor.frame,
+                post_sfmt_position: representative.landing_cursor.sfmt_position,
+                post_status,
+                target_inputs: hits
+                    .iter()
+                    .map(|hit| TimeleapTargetInput {
+                        frame: hit.input_cursor.frame,
+                        tick: origin.scan_start_tick.saturating_add(
+                            hit.input_cursor
+                                .tick
+                                .saturating_sub(representative_scan_tick),
+                        ),
+                    })
+                    .collect::<Vec<_>>()
+                    .into(),
+            }
         })
         .collect()
 }
@@ -864,6 +1357,8 @@ pub(super) struct TimeleapSearchStats {
     a_input_search_micros: u64,
     candidate_restore_micros: u64,
     #[cfg(test)]
+    scope_resolution_wall_micros: u64,
+    #[cfg(test)]
     candidate_snapshot_micros: u64,
     #[cfg(test)]
     candidate_preparation_wall_micros: u64,
@@ -898,6 +1393,7 @@ pub(super) struct TimeleapSearchStats {
     event_generation_bound_micros: u64,
     event_generation_max_outputs: u64,
     remembered_checkpoints: usize,
+    result_truncated: bool,
 }
 
 impl TimeleapSearchStats {
@@ -946,6 +1442,9 @@ impl TimeleapSearchStats {
             .saturating_add(other.candidate_restore_micros);
         #[cfg(test)]
         {
+            self.scope_resolution_wall_micros = self
+                .scope_resolution_wall_micros
+                .saturating_add(other.scope_resolution_wall_micros);
             self.candidate_snapshot_micros = self
                 .candidate_snapshot_micros
                 .saturating_add(other.candidate_snapshot_micros);
@@ -1038,6 +1537,7 @@ impl TimeleapSearchStats {
         self.remembered_checkpoints = self
             .remembered_checkpoints
             .saturating_add(other.remembered_checkpoints);
+        self.result_truncated |= other.result_truncated;
     }
 }
 
@@ -1085,6 +1585,7 @@ pub(super) fn search_candidates_from_timeline_with_stats(
     )
 }
 
+#[cfg(test)]
 fn search_candidates_from_timeline_with_frame1_filter(
     config: &TimeleapConfig,
     timeline_start: &TimeleapTimelineStart,
@@ -1095,6 +1596,93 @@ fn search_candidates_from_timeline_with_frame1_filter(
     consider_delay: Option<&ConsiderDelayConfig>,
     parallelize_consider_delay: bool,
     frame1_filter: Option<(i64, i64)>,
+) -> Result<(Vec<TimeleapCandidateGroup>, TimeleapSearchStats), String> {
+    search_candidates_from_timeline_with_frame1_filter_and_grace(
+        config,
+        timeline_start,
+        current_tick,
+        cache,
+        cancel,
+        merge_future_states,
+        consider_delay,
+        parallelize_consider_delay,
+        frame1_filter,
+        0,
+        0,
+    )
+}
+
+fn search_candidates_from_timeline_with_frame1_filter_and_grace(
+    config: &TimeleapConfig,
+    timeline_start: &TimeleapTimelineStart,
+    current_tick: i64,
+    cache: &ObservationCache,
+    cancel: Option<&AtomicBool>,
+    merge_future_states: bool,
+    consider_delay: Option<&ConsiderDelayConfig>,
+    parallelize_consider_delay: bool,
+    frame1_filter: Option<(i64, i64)>,
+    grace_min: i64,
+    target_grace_min: i64,
+) -> Result<(Vec<TimeleapCandidateGroup>, TimeleapSearchStats), String> {
+    search_candidates_from_timeline_with_cache_budget(
+        config,
+        timeline_start,
+        current_tick,
+        cache,
+        cancel,
+        merge_future_states,
+        consider_delay,
+        parallelize_consider_delay,
+        frame1_filter,
+        usize::MAX,
+        grace_min,
+        target_grace_min,
+    )
+}
+
+#[cfg(test)]
+pub(super) fn search_candidates_from_timeline_with_preparation_cache_budget(
+    config: &TimeleapConfig,
+    timeline_start: &TimeleapTimelineStart,
+    current_tick: i64,
+    cache: &ObservationCache,
+    cancel: Option<&AtomicBool>,
+    merge_future_states: bool,
+    consider_delay: Option<&ConsiderDelayConfig>,
+    parallelize_consider_delay: bool,
+    frame1_filter: Option<(i64, i64)>,
+    preparation_cache_budget_bytes: usize,
+) -> Result<(Vec<TimeleapCandidateGroup>, TimeleapSearchStats), String> {
+    search_candidates_from_timeline_with_cache_budget(
+        config,
+        timeline_start,
+        current_tick,
+        cache,
+        cancel,
+        merge_future_states,
+        consider_delay,
+        parallelize_consider_delay,
+        frame1_filter,
+        preparation_cache_budget_bytes,
+        0,
+        0,
+    )
+}
+
+fn search_candidates_from_timeline_with_cache_budget(
+    config: &TimeleapConfig,
+    timeline_start: &TimeleapTimelineStart,
+    current_tick: i64,
+    cache: &ObservationCache,
+    cancel: Option<&AtomicBool>,
+    merge_future_states: bool,
+    consider_delay: Option<&ConsiderDelayConfig>,
+    parallelize_consider_delay: bool,
+    frame1_filter: Option<(i64, i64)>,
+    preparation_cache_budget_bytes: usize,
+    grace_min: i64,
+    target_grace_min: i64,
 ) -> Result<(Vec<TimeleapCandidateGroup>, TimeleapSearchStats), String> {
     validate_config(config)?;
     if cache.seed != config.seed {
@@ -1143,6 +1731,8 @@ fn search_candidates_from_timeline_with_frame1_filter(
             max_tick: config.max_frame1_elapsed_ticks,
         },
     };
+    #[cfg(test)]
+    let scope_started = std::time::Instant::now();
     let scope = resolve_frame1_origin_scope(
         Frame1OriginQuery {
             target_frame: config.target_frame,
@@ -1153,6 +1743,10 @@ fn search_candidates_from_timeline_with_frame1_filter(
         sfmt,
         cancel,
     )?;
+    #[cfg(test)]
+    {
+        stats.scope_resolution_wall_micros = scope_started.elapsed().as_micros() as u64;
+    }
     let range = scope.range;
     stats.scope_resolution_ticks = scope.scope_resolution_ticks;
     if range.is_empty() {
@@ -1179,10 +1773,11 @@ fn search_candidates_from_timeline_with_frame1_filter(
                 cache,
                 base_cursor,
                 config.target_frame,
+                preparation_cache_budget_bytes,
             )?;
             let core_start_sfmt = cached_sfmt_at(cache, scope.core_start.cursor.sfmt_position)?;
-            let (mut candidates, delay_stats, target_reached) =
-                search_consider_delay_candidates_parallel_with_caches(
+            let (mut timeline_results, delay_stats, target_reached) =
+                search_consider_delay_timeline_results_parallel_with_caches(
                     config,
                     delay,
                     start_tick,
@@ -1197,12 +1792,9 @@ fn search_candidates_from_timeline_with_frame1_filter(
                 )?;
             stats.core_frame1_origin_ticks = delay_stats.normal_ticks_scanned;
             stats.add_candidate_stats(delay_stats);
-            let core_touches_lower = candidates
-                .iter()
-                .any(|candidate| candidate.frame1_tick == start_tick);
-            let core_touches_upper = candidates
-                .iter()
-                .any(|candidate| candidate.frame1_tick.saturating_add(1) == end_tick);
+            let core_touches_lower = has_hit_origin_at_tick(&timeline_results, start_tick);
+            let core_touches_upper =
+                has_hit_origin_at_tick(&timeline_results, end_tick.saturating_sub(1));
 
             if core_touches_lower && start_tick > 0 {
                 let mut boundary_end = start_tick;
@@ -1222,8 +1814,8 @@ fn search_candidates_from_timeline_with_frame1_filter(
                     }
                     let chunk = Frame1CandidateRange::new(checkpoint.cursor.tick, boundary_end);
                     let checkpoint_sfmt = cached_sfmt_at(cache, checkpoint.cursor.sfmt_position)?;
-                    let (chunk_candidates, chunk_stats, _) =
-                        search_consider_delay_candidates_parallel_with_caches(
+                    let (chunk_results, chunk_stats, _) =
+                        search_consider_delay_timeline_results_parallel_with_caches(
                             config,
                             delay,
                             chunk.start_tick,
@@ -1240,15 +1832,12 @@ fn search_candidates_from_timeline_with_frame1_filter(
                         .boundary_probe_ticks
                         .saturating_add(chunk_stats.normal_ticks_scanned);
                     stats.add_candidate_stats(chunk_stats);
-                    let boundary = take_contiguous_suffix(chunk_candidates, chunk);
+                    let boundary = take_deferred_contiguous_edge(chunk_results, chunk, false);
                     stats.boundary_frame1_origin_ticks = stats
                         .boundary_frame1_origin_ticks
                         .saturating_add(boundary.connected_ticks);
                     let reaches_prior_checkpoint = boundary.reaches_chunk_edge;
-                    candidates.extend(boundary.candidates);
-                    if candidates.len() >= MAX_CANDIDATES {
-                        return Err("Timeleap候補が多すぎます。検索範囲を狭めてください。".into());
-                    }
+                    timeline_results.extend(boundary.results);
                     if !reaches_prior_checkpoint {
                         break;
                     }
@@ -1270,8 +1859,8 @@ fn search_candidates_from_timeline_with_frame1_filter(
                         .saturating_add(GROUP_BOUNDARY_PROBE_CHUNK_TICKS)
                         .min(MAX_NORMAL_TIMELINE_TICKS as i64);
                     let chunk = Frame1CandidateRange::new(extension_start_tick, extension_end_tick);
-                    let (extension_candidates, extension_stats, extension_target_reached) =
-                        search_consider_delay_candidates_parallel_with_caches(
+                    let (extension_results, extension_stats, extension_target_reached) =
+                        search_consider_delay_timeline_results_parallel_with_caches(
                             config,
                             delay,
                             chunk.start_tick,
@@ -1288,15 +1877,12 @@ fn search_candidates_from_timeline_with_frame1_filter(
                         .boundary_probe_ticks
                         .saturating_add(extension_stats.normal_ticks_scanned);
                     stats.add_candidate_stats(extension_stats);
-                    let boundary = take_contiguous_prefix(extension_candidates, chunk);
+                    let boundary = take_deferred_contiguous_edge(extension_results, chunk, true);
                     stats.boundary_frame1_origin_ticks = stats
                         .boundary_frame1_origin_ticks
                         .saturating_add(boundary.connected_ticks);
                     let reaches_next_chunk = boundary.reaches_chunk_edge;
-                    candidates.extend(boundary.candidates);
-                    if candidates.len() >= MAX_CANDIDATES {
-                        return Err("Timeleap候補が多すぎます。検索範囲を狭めてください。".into());
-                    }
+                    timeline_results.extend(boundary.results);
                     if !reaches_next_chunk || extension_target_reached {
                         break;
                     }
@@ -1312,9 +1898,15 @@ fn search_candidates_from_timeline_with_frame1_filter(
             }
             #[cfg(test)]
             let grouping_started = std::time::Instant::now();
-            let groups = groups_intersecting_tick_window_cancelable(
-                candidates, start_tick, end_tick, cancel,
+            let (groups, truncated) = group_deferred_timeline_results(
+                timeline_results,
+                grace_min,
+                target_grace_min,
+                MAX_FRAME1_SEARCH_OUTPUT_ROWS,
+                Some((start_tick, end_tick)),
+                cancel,
             )?;
+            stats.result_truncated = truncated;
             #[cfg(test)]
             {
                 stats.candidate_grouping_micros = grouping_started.elapsed().as_micros() as u64;
@@ -1332,7 +1924,6 @@ fn search_candidates_from_timeline_with_frame1_filter(
     let mut delay_input_window_cache = HashMap::new();
     let mut extension_delay_window_suffixes = HashMap::new();
     let mut scan_end_tick = end_tick;
-    let max_scanned_candidates = MAX_CANDIDATES;
 
     // 進行していない状態も含め、各tickの開始状態を候補として評価する。
     while cursor.tick < scan_end_tick {
@@ -1388,9 +1979,6 @@ fn search_candidates_from_timeline_with_frame1_filter(
         let candidate_reached_target = candidate.is_some();
         if let Some(candidate) = candidate {
             candidates.push(candidate);
-            if candidates.len() >= max_scanned_candidates {
-                return Err("Timeleap候補が多すぎます。検索範囲を狭めてください。".into());
-            }
         }
         if frame1_tick >= end_tick {
             stats.boundary_probe_ticks = stats.boundary_probe_ticks.saturating_add(1);
@@ -1452,9 +2040,6 @@ fn search_candidates_from_timeline_with_frame1_filter(
                 .saturating_add(boundary.connected_ticks);
             let reaches_prior_checkpoint = boundary.reaches_chunk_edge;
             candidates.extend(boundary.candidates);
-            if candidates.len() >= MAX_CANDIDATES {
-                return Err("Timeleap候補が多すぎます。検索範囲を狭めてください。".into());
-            }
             if !reaches_prior_checkpoint {
                 break;
             }
@@ -1472,8 +2057,16 @@ fn search_candidates_from_timeline_with_frame1_filter(
             .sum::<usize>();
     #[cfg(test)]
     let grouping_started = std::time::Instant::now();
-    let groups =
-        groups_intersecting_tick_window_cancelable(candidates, start_tick, end_tick, cancel)?;
+    let (groups, truncated) = groups_intersecting_tick_window_cancelable(
+        candidates,
+        start_tick,
+        end_tick,
+        grace_min,
+        target_grace_min,
+        MAX_FRAME1_SEARCH_OUTPUT_ROWS,
+        cancel,
+    )?;
+    stats.result_truncated = truncated;
     #[cfg(test)]
     {
         stats.candidate_grouping_micros = grouping_started.elapsed().as_micros() as u64;
@@ -1582,7 +2175,7 @@ fn evaluate_serial_candidate(
         pre_status,
         post_frame: candidate_cursor.frame,
         post_sfmt_position: candidate_cursor.sfmt_position,
-        post_status: candidate_status,
+        post_status: candidate_status.into(),
         target_inputs: target_inputs.into(),
     }))
 }
@@ -1663,9 +2256,6 @@ fn scan_serial_candidate_range(
             stats,
         )? {
             candidates.push(candidate);
-            if candidates.len() >= MAX_CANDIDATES {
-                return Err("Timeleap候補が多すぎます。検索範囲を狭めてください。".into());
-            }
         }
     }
     Ok(candidates)
@@ -1677,38 +2267,35 @@ pub(super) fn groups_intersecting_tick_window(
     start_tick: i64,
     end_tick: i64,
 ) -> Result<Vec<TimeleapCandidateGroup>, String> {
-    groups_intersecting_tick_window_cancelable(candidates, start_tick, end_tick, None)
+    groups_intersecting_tick_window_cancelable(
+        candidates,
+        start_tick,
+        end_tick,
+        0,
+        0,
+        usize::MAX,
+        None,
+    )
+    .map(|(groups, _)| groups)
 }
 
 fn groups_intersecting_tick_window_cancelable(
     candidates: Vec<TimeleapCandidate>,
     start_tick: i64,
     end_tick: i64,
+    grace_min: i64,
+    target_grace_min: i64,
+    max_rows: usize,
     cancel: Option<&AtomicBool>,
-) -> Result<Vec<TimeleapCandidateGroup>, String> {
-    let mut included_candidate_ticks = std::collections::HashSet::new();
-    let grouped = group_candidates_cancelable(candidates, cancel)?;
-    let mut groups = Vec::with_capacity(grouped.len());
-    for (group_index, group) in grouped.into_iter().enumerate() {
-        if group_index % CANDIDATE_GROUP_CANCEL_INTERVAL == 0 && is_cancelled(cancel) {
-            return Err("Timeleap候補検索がキャンセルされました。".into());
-        }
-        let intersects_window =
-            group.frame1_tick_start < end_tick && group.frame1_tick_end >= start_tick;
-        if intersects_window {
-            for (candidate_index, candidate) in group.candidates.iter().enumerate() {
-                if candidate_index % CANDIDATE_GROUP_CANCEL_INTERVAL == 0 && is_cancelled(cancel) {
-                    return Err("Timeleap候補検索がキャンセルされました。".into());
-                }
-                included_candidate_ticks.insert(candidate.frame1_tick);
-            }
-            groups.push(group);
-        }
-    }
-    if included_candidate_ticks.len() >= MAX_CANDIDATES {
-        return Err("Timeleap候補が多すぎます。検索範囲を狭めてください。".into());
-    }
-    Ok(groups)
+) -> Result<(Vec<TimeleapCandidateGroup>, bool), String> {
+    group_candidates_limited_cancelable(
+        candidates,
+        grace_min,
+        target_grace_min,
+        max_rows,
+        Some((start_tick, end_tick)),
+        cancel,
+    )
 }
 
 // This cache owner is constructed once per Frame1 search request and never
@@ -1732,6 +2319,7 @@ impl ConsiderDelaySearchCaches {
         cache: &ObservationCache,
         cursor: Cursor,
         target_frame: i64,
+        preparation_budget_bytes: usize,
     ) -> Result<Self, String> {
         let estimated_entry_bytes = estimate_memo_entry_bytes(models);
         let worker_count = rayon::current_num_threads().min(MAX_PARALLEL_TIMELEAP_WORKERS);
@@ -1741,12 +2329,10 @@ impl ConsiderDelaySearchCaches {
             .map_err(|error| format!("Timeleap検索workerを作成できません: {error}"))?;
         let transition_values = candidate_transition_values(cache, cursor, target_frame)?;
         let transition_trigger_index = transition_values.as_deref().map(NoBlinkTriggerIndex::new);
-        let preparation_budget = Arc::new(CacheMemoryBudget::new(MAX_TIMELEAP_MEMO_CACHE_BYTES));
+        let preparation_budget = Arc::new(CacheMemoryBudget::new(preparation_budget_bytes));
         let preparation_suffixes =
             SharedTargetSuffixCache::with_budget(preparation_budget.clone(), estimated_entry_bytes);
-        let consider_delay_input_budget = Arc::new(CacheMemoryBudget::new(
-            MAX_SHARED_CONSIDER_DELAY_INPUT_CACHE_BYTES,
-        ));
+        let consider_delay_input_budget = Arc::new(CacheMemoryBudget::new(usize::MAX));
         let consider_delay_input_suffixes = SharedConsiderDelayInputSuffixCache::with_budget(
             consider_delay_input_budget.clone(),
             estimated_entry_bytes,
@@ -1783,8 +2369,13 @@ pub(super) fn search_consider_delay_candidates_parallel<B: Into<EventGenerationF
     cancel: Option<&AtomicBool>,
 ) -> Result<(Vec<TimeleapCandidate>, TimeleapSearchStats), String> {
     let event_generation_bounds = event_generation_bounds.into();
-    let shared_caches =
-        ConsiderDelaySearchCaches::new(config.models, cache, cursor, config.target_frame)?;
+    let shared_caches = ConsiderDelaySearchCaches::new(
+        config.models,
+        cache,
+        cursor,
+        config.target_frame,
+        usize::MAX,
+    )?;
     let (candidates, stats, _) = search_consider_delay_candidates_parallel_with_caches(
         config,
         delay,
@@ -1801,7 +2392,7 @@ pub(super) fn search_consider_delay_candidates_parallel<B: Into<EventGenerationF
     Ok((candidates, stats))
 }
 
-fn search_consider_delay_candidates_parallel_with_caches(
+fn search_consider_delay_timeline_results_parallel_with_caches(
     config: &TimeleapConfig,
     delay: &ConsiderDelayConfig,
     start_tick: i64,
@@ -1813,7 +2404,14 @@ fn search_consider_delay_candidates_parallel_with_caches(
     event_generation_bounds: EventGenerationFrameBounds,
     shared_caches: &ConsiderDelaySearchCaches,
     cancel: Option<&AtomicBool>,
-) -> Result<(Vec<TimeleapCandidate>, TimeleapSearchStats, bool), String> {
+) -> Result<
+    (
+        Vec<MergedConsiderDelayTimelineResult>,
+        TimeleapSearchStats,
+        bool,
+    ),
+    String,
+> {
     let enumeration_started = std::time::Instant::now();
     let delay_ticks = i32::try_from(delay.delay_frames / 2 + 2)
         .map_err(|_| "Consider Delayの値が計算可能な範囲を超えています。")?;
@@ -1835,9 +2433,16 @@ fn search_consider_delay_candidates_parallel_with_caches(
     let transition_values_start = shared_caches.transition_values_start;
     let transition_values = shared_caches.transition_values.as_deref();
     let transition_trigger_index = shared_caches.transition_trigger_index.as_ref();
-    let estimated_entry_bytes = estimate_memo_entry_bytes(config.models);
     let preparation_suffix_states_before = shared_caches.preparation_suffixes.len();
     let event_input_suffix_states_before = shared_caches.consider_delay_input_suffixes.len();
+    #[cfg(test)]
+    let preparation_cache_hits_before = shared_caches.preparation_suffixes.hit_count();
+    #[cfg(test)]
+    let preparation_cache_misses_before = shared_caches.preparation_suffixes.miss_count();
+    #[cfg(test)]
+    let preparation_cache_bypasses_before = shared_caches.preparation_suffixes.bypass_count();
+    #[cfg(test)]
+    let preparation_cache_waits_before = shared_caches.preparation_suffixes.wait_count();
     let source_start_tick = cursor.tick;
     let mut source = CandidateSnapshotSource {
         cursor,
@@ -1893,7 +2498,6 @@ fn search_consider_delay_candidates_parallel_with_caches(
                         transition_values.as_deref(),
                         transition_trigger_index,
                         transition_values_start,
-                        estimated_entry_bytes,
                         cancel,
                     )
                 })
@@ -1947,13 +2551,17 @@ fn search_consider_delay_candidates_parallel_with_caches(
         timelines
             .into_par_iter()
             .map(
-                |work| -> Result<(Vec<TimeleapCandidate>, TimeleapSearchStats), String> {
+                |work| -> Result<(MergedConsiderDelayTimelineResult, TimeleapSearchStats), String> {
                     if is_cancelled(cancel) {
                         return Err("Timeleap候補検索がキャンセルされました。".into());
                     }
                     let mut local_stats = TimeleapSearchStats::default();
-                    let candidate_status = work.scan_status;
-                    let candidate_cursor = work.scan_cursor;
+                    let MergedConsiderDelayTimeline {
+                        representative_scan_tick,
+                        scan_status: candidate_status,
+                        scan_cursor: candidate_cursor,
+                        origins,
+                    } = work;
                     let window_frames = consider_delay_initial_window_frames(
                         delay,
                         delay_ticks,
@@ -1986,14 +2594,14 @@ fn search_consider_delay_candidates_parallel_with_caches(
                                     &candidate_cursor,
                                 );
                                 let restore_started = std::time::Instant::now();
-                                let candidates = restore_shared_timeline_result(
-                                    work.origins,
-                                    work.representative_scan_tick,
+                                let deferred = defer_shared_timeline_result(
+                                    representative_scan_tick,
+                                    origins,
                                     hits,
                                 );
                                 local_stats.candidate_restore_micros =
                                     restore_started.elapsed().as_micros() as u64;
-                                return Ok((candidates, local_stats));
+                                return Ok((deferred, local_stats));
                             }
                             SharedMemoLookup::Owner(entry) => {
                                 local_stats.shared_consider_delay_input_result_misses = local_stats
@@ -2020,14 +2628,14 @@ fn search_consider_delay_candidates_parallel_with_caches(
                                             &candidate_cursor,
                                         );
                                         let restore_started = std::time::Instant::now();
-                                        let candidates = restore_shared_timeline_result(
-                                            work.origins,
-                                            work.representative_scan_tick,
+                                        let deferred = defer_shared_timeline_result(
+                                            representative_scan_tick,
+                                            origins,
                                             hits,
                                         );
                                         local_stats.candidate_restore_micros =
                                             restore_started.elapsed().as_micros() as u64;
-                                        return Ok((candidates, local_stats));
+                                        return Ok((deferred, local_stats));
                                     }
                                     SharedMemoWait::Retry => continue,
                                 }
@@ -2089,31 +2697,44 @@ fn search_consider_delay_candidates_parallel_with_caches(
                     local_stats.remembered_checkpoints =
                         window_suffixes.values().map(HashMap::len).sum::<usize>();
                     let restore_started = std::time::Instant::now();
-                    let candidates = restore_shared_timeline_result(
-                        work.origins,
-                        work.representative_scan_tick,
-                        hits,
-                    );
+                    let deferred =
+                        defer_shared_timeline_result(representative_scan_tick, origins, hits);
                     local_stats.candidate_restore_micros =
                         restore_started.elapsed().as_micros() as u64;
-                    Ok((candidates, local_stats))
+                    Ok((deferred, local_stats))
                 },
             )
             .collect::<Vec<_>>()
     });
 
     stats.a_input_search_micros = a_input_started.elapsed().as_micros() as u64;
-    let mut candidates = Vec::new();
+    let mut timeline_results = Vec::with_capacity(outputs.len());
     for output in outputs {
-        let (mut worker_candidates, worker_stats) = output?;
+        let (timeline_result, worker_stats) = output?;
         stats.add_candidate_stats(worker_stats);
-        candidates.append(&mut worker_candidates);
-        if candidates.len() >= MAX_CANDIDATES {
-            return Err("Timeleap候補が多すぎます。検索範囲を狭めてください。".into());
-        }
+        timeline_results.push(timeline_result);
     }
     if is_cancelled(cancel) {
         return Err("Timeleap候補検索がキャンセルされました。".into());
+    }
+    #[cfg(test)]
+    {
+        stats.shared_suffix_cache_hits = shared_caches
+            .preparation_suffixes
+            .hit_count()
+            .saturating_sub(preparation_cache_hits_before);
+        stats.shared_suffix_cache_misses = shared_caches
+            .preparation_suffixes
+            .miss_count()
+            .saturating_sub(preparation_cache_misses_before);
+        stats.shared_suffix_cache_bypasses = shared_caches
+            .preparation_suffixes
+            .bypass_count()
+            .saturating_sub(preparation_cache_bypasses_before);
+        stats.shared_suffix_cache_waits = shared_caches
+            .preparation_suffixes
+            .wait_count()
+            .saturating_sub(preparation_cache_waits_before);
     }
     stats.a_window_ticks_simulated = stats
         .candidate_ticks_simulated
@@ -2125,7 +2746,47 @@ fn search_consider_delay_candidates_parallel_with_caches(
         .saturating_sub(event_input_suffix_states_before);
     stats.shared_consider_delay_input_suffix_peak_bytes =
         shared_caches.consider_delay_input_budget.peak_bytes();
-    Ok((candidates, stats, source.target_reached))
+    Ok((timeline_results, stats, source.target_reached))
+}
+
+#[cfg(test)]
+fn search_consider_delay_candidates_parallel_with_caches(
+    config: &TimeleapConfig,
+    delay: &ConsiderDelayConfig,
+    start_tick: i64,
+    end_tick: i64,
+    status: TimeleapStatus,
+    cursor: Cursor,
+    sfmt: Sfmt,
+    cache: &ObservationCache,
+    event_generation_bounds: EventGenerationFrameBounds,
+    shared_caches: &ConsiderDelaySearchCaches,
+    cancel: Option<&AtomicBool>,
+) -> Result<(Vec<TimeleapCandidate>, TimeleapSearchStats, bool), String> {
+    let (timeline_results, stats, target_reached) =
+        search_consider_delay_timeline_results_parallel_with_caches(
+            config,
+            delay,
+            start_tick,
+            end_tick,
+            status,
+            cursor,
+            sfmt,
+            cache,
+            event_generation_bounds,
+            shared_caches,
+            cancel,
+        )?;
+    let mut candidates = Vec::new();
+    for mut result in timeline_results {
+        let origins = std::mem::take(&mut result.origins);
+        for origin in origins {
+            if let Some(candidate) = materialize_deferred_candidate(&result, origin) {
+                candidates.push(candidate);
+            }
+        }
+    }
+    Ok((candidates, stats, target_reached))
 }
 
 fn candidate_transition_values(
@@ -2166,7 +2827,6 @@ fn prepare_consider_delay_candidate(
     transition_values: Option<&[u64]>,
     transition_trigger_index: Option<&NoBlinkTriggerIndex>,
     transition_values_start: i64,
-    estimated_entry_bytes: usize,
     cancel: Option<&AtomicBool>,
 ) -> Result<
     (
@@ -2196,7 +2856,7 @@ fn prepare_consider_delay_candidate(
         .saturating_sub(event_input_preroll_frames)
         .max(minimum_frame);
     let mut preparation_stats = TimeleapSearchStats::default();
-    let suffix_cache_limit = MAX_TIMELEAP_MEMO_CACHE_BYTES / estimated_entry_bytes.max(1);
+    let suffix_cache_limit = usize::MAX;
     if let Some(values) = transition_values {
         advance_to_target_with_cached_values_and_merging(
             preparation_target,
@@ -2985,15 +3645,38 @@ pub(super) fn is_cancelled(cancel: Option<&AtomicBool>) -> bool {
 }
 
 #[cfg(test)]
+#[cfg(test)]
 pub(super) fn group_candidates(candidates: Vec<TimeleapCandidate>) -> Vec<TimeleapCandidateGroup> {
-    group_candidates_cancelable(candidates, None)
+    group_candidates_cancelable(candidates, 0, 0, None)
         .expect("candidate grouping without a cancellation token cannot be cancelled")
 }
 
+#[cfg(test)]
 fn group_candidates_cancelable(
-    mut candidates: Vec<TimeleapCandidate>,
+    candidates: Vec<TimeleapCandidate>,
+    grace_min: i64,
+    target_grace_min: i64,
     cancel: Option<&AtomicBool>,
 ) -> Result<Vec<TimeleapCandidateGroup>, String> {
+    group_candidates_limited_cancelable(
+        candidates,
+        grace_min,
+        target_grace_min,
+        usize::MAX,
+        None,
+        cancel,
+    )
+    .map(|(groups, _)| groups)
+}
+
+fn group_candidates_limited_cancelable(
+    mut candidates: Vec<TimeleapCandidate>,
+    grace_min: i64,
+    target_grace_min: i64,
+    max_rows: usize,
+    frame1_window: Option<(i64, i64)>,
+    cancel: Option<&AtomicBool>,
+) -> Result<(Vec<TimeleapCandidateGroup>, bool), String> {
     let mut needs_sort = false;
     for (index, pair) in candidates.windows(2).enumerate() {
         if index % CANDIDATE_GROUP_CANCEL_INTERVAL == 0 && is_cancelled(cancel) {
@@ -3011,110 +3694,98 @@ fn group_candidates_cancelable(
         candidates.sort_by_key(|candidate| candidate.frame1_tick);
     }
 
-    let mut groups: Vec<TimeleapCandidateGroup> = Vec::new();
-    for (index, candidate) in candidates.into_iter().enumerate() {
-        if index % CANDIDATE_GROUP_CANCEL_INTERVAL == 0 && is_cancelled(cancel) {
+    let candidate_count = candidates.len();
+    let mut candidates = candidates.into_iter().map(Some).collect::<Vec<_>>();
+    let mut expanded = Vec::with_capacity(max_rows.min(candidate_count.saturating_mul(2)));
+    let mut coarse_start = 0;
+    while coarse_start < candidate_count {
+        if is_cancelled(cancel) {
             return Err("Timeleap候補検索がキャンセルされました。".into());
         }
-        if let Some(group) = groups.last_mut() {
-            let expected_next = group.frame1_tick_end.saturating_add(1);
-            if candidate.frame1_tick <= expected_next {
-                group.frame1_end = candidate.frame1;
-                group.frame1_tick_end = candidate.frame1_tick;
-                group.candidates.push(candidate);
-                group.grace_frames = group
-                    .frame1_tick_end
-                    .saturating_sub(group.frame1_tick_start)
-                    .saturating_add(1)
-                    .saturating_mul(2);
-                group.representative_frame1 = representative_candidate_frame(group);
-                group.frame2_ticks = representative_frame2_ticks(group);
-                continue;
+        let mut coarse_end = coarse_start + 1;
+        let mut coarse_tick_end = candidates[coarse_start]
+            .as_ref()
+            .expect("candidate is present before grouping")
+            .frame1_tick;
+        while coarse_end < candidate_count {
+            let tick = candidates[coarse_end]
+                .as_ref()
+                .expect("candidate is present before grouping")
+                .frame1_tick;
+            if tick > coarse_tick_end.saturating_add(1) {
+                break;
             }
+            coarse_tick_end = tick;
+            coarse_end += 1;
         }
-        let frame1 = candidate.frame1;
-        let frame1_tick = candidate.frame1_tick;
-        groups.push(TimeleapCandidateGroup {
-            frame1_start: frame1,
-            frame1_end: frame1,
-            frame1_tick_start: frame1_tick,
-            frame1_tick_end: frame1_tick,
-            representative_frame1: frame1,
-            frame2_ticks: candidate.frame1_to_frame2_ticks(),
-            grace_frames: 2,
-            target_frame_start: 0,
-            target_frame_end: 0,
-            target_tick_start: 0,
-            target_tick_end: 0,
-            representative_target_frame: 0,
-            target_grace_frames: 0,
-            candidates: smallvec::smallvec![candidate],
-        });
-    }
-    let candidate_count = groups
-        .iter()
-        .map(|group| group.candidates.len())
-        .sum::<usize>();
-    let mut expanded = Vec::with_capacity(candidate_count.saturating_mul(2));
-    for group in groups {
-        let mut remaining = group.candidates.into_iter().peekable();
-        let mut run = Vec::new();
-        while let Some(first) = remaining.next() {
-            run.clear();
-            run.push(first);
-            loop {
-                if run.len() % CANDIDATE_GROUP_CANCEL_INTERVAL == 0 && is_cancelled(cancel) {
-                    return Err("Timeleap候補検索がキャンセルされました。".into());
-                }
-                let expected_next = run
-                    .last()
-                    .expect("a Frame1 run always has its first candidate")
-                    .frame1_tick
-                    .saturating_add(1);
-                if !remaining
-                    .peek()
-                    .is_some_and(|candidate| candidate.frame1_tick == expected_next)
-                {
+
+        let mut run_start = coarse_start;
+        while run_start < coarse_end {
+            let mut run_end = run_start + 1;
+            while run_end < coarse_end {
+                let previous_tick = candidates[run_end - 1]
+                    .as_ref()
+                    .expect("candidate is present before grouping")
+                    .frame1_tick;
+                let next_tick = candidates[run_end]
+                    .as_ref()
+                    .expect("candidate is present before grouping")
+                    .frame1_tick;
+                if next_tick != previous_tick.saturating_add(1) {
                     break;
                 }
-                run.push(
-                    remaining
-                        .next()
-                        .expect("peeked candidate remains in the iterator"),
-                );
+                run_end += 1;
             }
 
-            let frame1_tick_start = run[0].frame1_tick;
-            let frame1_tick_end = run[run.len() - 1].frame1_tick;
-            let frame1_start = run[0].frame1;
-            let frame1_end = run[run.len() - 1].frame1;
+            let (frame1_tick_start, frame1_tick_end, frame1_start, frame1_end) = {
+                let first = candidates[run_start]
+                    .as_ref()
+                    .expect("candidate is present before grouping");
+                let last = candidates[run_end - 1]
+                    .as_ref()
+                    .expect("candidate is present before grouping");
+                (
+                    first.frame1_tick,
+                    last.frame1_tick,
+                    first.frame1,
+                    last.frame1,
+                )
+            };
             let grace_frames = frame1_tick_end
                 .saturating_sub(frame1_tick_start)
                 .saturating_add(1)
                 .saturating_mul(2);
+            let intersects_window = frame1_window
+                .is_none_or(|(start, end)| frame1_tick_start < end && frame1_tick_end >= start);
 
-            for (candidate_index, candidate) in run.drain(..).enumerate() {
-                if candidate_index % CANDIDATE_GROUP_CANCEL_INTERVAL == 0 && is_cancelled(cancel) {
-                    return Err("Timeleap候補検索がキャンセルされました。".into());
-                }
-                let mut candidate = Some(candidate);
-                let target_inputs_are_not_strictly_sorted = candidate
-                    .as_ref()
-                    .expect("candidate is present before grouping")
-                    .target_inputs
-                    .windows(2)
-                    .any(|pair| pair[0].tick >= pair[1].tick);
-                if target_inputs_are_not_strictly_sorted {
-                    let intervals = target_input_intervals(
-                        candidate
-                            .as_ref()
-                            .expect("candidate is present before fallback grouping"),
-                    );
+            if grace_frames >= grace_min && intersects_window {
+                for candidate_index in run_start..run_end {
+                    if candidate_index % CANDIDATE_GROUP_CANCEL_INTERVAL == 0
+                        && is_cancelled(cancel)
+                    {
+                        return Err("Timeleap候補検索がキャンセルされました。".into());
+                    }
+                    let candidate = candidates[candidate_index]
+                        .take()
+                        .expect("candidate is taken once after Frame1 grace passes");
+                    let mut intervals = candidate_target_intervals(&candidate);
+                    intervals.retain(|interval| {
+                        interval
+                            .len
+                            .try_into()
+                            .unwrap_or(i64::MAX)
+                            .saturating_mul(2)
+                            >= target_grace_min
+                    });
+                    if intervals.is_empty() {
+                        continue;
+                    }
                     let interval_count = intervals.len();
+                    let mut candidate = Some(candidate);
                     for (interval_index, interval) in intervals.into_iter().enumerate() {
-                        let interval_start = interval[0];
-                        let interval_end = interval[interval.len() - 1];
-                        let representative = interval[interval.len() / 2];
+                        if expanded.len() >= max_rows {
+                            return Ok((expanded, true));
+                        }
                         let grouped_candidate = if interval_index + 1 == interval_count {
                             candidate.take().expect("last interval owns the candidate")
                         } else {
@@ -3131,95 +3802,20 @@ fn group_candidates_cancelable(
                             frame1_tick_end,
                             grace_frames,
                             grouped_candidate,
-                            interval_start,
-                            interval_end,
-                            representative,
-                            interval.len(),
+                            interval.start,
+                            interval.end,
+                            interval.representative,
+                            interval.len,
+                            target_grace_min,
                         );
-                    }
-                } else if candidate
-                    .as_ref()
-                    .expect("candidate is present before empty-input grouping")
-                    .target_inputs
-                    .is_empty()
-                {
-                    let candidate = candidate.take().expect("candidate is present");
-                    let target = TimeleapTargetInput {
-                        frame: candidate.post_frame,
-                        tick: candidate.post_tick,
-                    };
-                    push_candidate_target_group(
-                        &mut expanded,
-                        frame1_start,
-                        frame1_end,
-                        frame1_tick_start,
-                        frame1_tick_end,
-                        grace_frames,
-                        candidate,
-                        target,
-                        target,
-                        target,
-                        1,
-                    );
-                } else {
-                    let target_input_len = candidate
-                        .as_ref()
-                        .expect("candidate is present before interval grouping")
-                        .target_inputs
-                        .len();
-                    let mut start = 0;
-                    loop {
-                        let (end, interval_start, interval_end, representative, is_last) = {
-                            let inputs = &candidate
-                                .as_ref()
-                                .expect("candidate remains until its last interval")
-                                .target_inputs;
-                            let mut end = start + 1;
-                            while end < target_input_len
-                                && inputs[end].tick == inputs[end - 1].tick.saturating_add(1)
-                            {
-                                end += 1;
-                            }
-                            let interval = &inputs[start..end];
-                            (
-                                end,
-                                interval[0],
-                                interval[interval.len() - 1],
-                                interval[interval.len() / 2],
-                                end == target_input_len,
-                            )
-                        };
-                        let grouped_candidate = if is_last {
-                            candidate.take().expect("last interval owns the candidate")
-                        } else {
-                            candidate
-                                .as_ref()
-                                .expect("candidate remains until its last interval")
-                                .clone()
-                        };
-                        push_candidate_target_group(
-                            &mut expanded,
-                            frame1_start,
-                            frame1_end,
-                            frame1_tick_start,
-                            frame1_tick_end,
-                            grace_frames,
-                            grouped_candidate,
-                            interval_start,
-                            interval_end,
-                            representative,
-                            end - start,
-                        );
-                        if is_last {
-                            break;
-                        }
-                        start = end;
                     }
                 }
             }
+            run_start = run_end;
         }
+        coarse_start = coarse_end;
     }
-    Ok(expanded)
+    Ok((expanded, false))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3235,7 +3831,15 @@ fn push_candidate_target_group(
     target_end: TimeleapTargetInput,
     target_representative: TimeleapTargetInput,
     interval_len: usize,
+    target_grace_min: i64,
 ) {
+    let target_grace_frames = interval_len
+        .try_into()
+        .unwrap_or(i64::MAX)
+        .saturating_mul(2);
+    if target_grace_frames < target_grace_min {
+        return;
+    }
     expanded.push(TimeleapCandidateGroup {
         frame1_start,
         frame1_end,
@@ -3251,10 +3855,7 @@ fn push_candidate_target_group(
         target_tick_start: target_start.tick,
         target_tick_end: target_end.tick,
         representative_target_frame: target_representative.frame,
-        target_grace_frames: interval_len
-            .try_into()
-            .unwrap_or(i64::MAX)
-            .saturating_mul(2),
+        target_grace_frames,
         candidates: smallvec::smallvec![candidate],
     });
 }
@@ -3287,21 +3888,54 @@ pub(super) fn target_input_intervals(
     intervals
 }
 
+fn candidate_target_intervals(
+    candidate: &TimeleapCandidate,
+) -> smallvec::SmallVec<[TargetInputInterval; 4]> {
+    let mut intervals = smallvec::SmallVec::new();
+    let inputs = &candidate.target_inputs;
+    if inputs.is_empty() {
+        let target = TimeleapTargetInput {
+            frame: candidate.post_frame,
+            tick: candidate.post_tick,
+        };
+        intervals.push(TargetInputInterval {
+            start: target,
+            end: target,
+            representative: target,
+            len: 1,
+        });
+        return intervals;
+    }
+    if inputs.windows(2).any(|pair| pair[0].tick >= pair[1].tick) {
+        return target_input_intervals(candidate)
+            .into_iter()
+            .map(|interval| TargetInputInterval {
+                start: interval[0],
+                end: interval[interval.len() - 1],
+                representative: interval[interval.len() / 2],
+                len: interval.len(),
+            })
+            .collect();
+    }
+
+    let mut start = 0;
+    while start < inputs.len() {
+        let mut end = start + 1;
+        while end < inputs.len() && inputs[end].tick == inputs[end - 1].tick.saturating_add(1) {
+            end += 1;
+        }
+        intervals.push(TargetInputInterval {
+            start: inputs[start],
+            end: inputs[end - 1],
+            representative: inputs[start + (end - start) / 2],
+            len: end - start,
+        });
+        start = end;
+    }
+    intervals
+}
+
 #[cfg(test)]
 pub(super) fn representative_frame(start: i64, end: i64) -> i64 {
     start.saturating_add(end.saturating_sub(start).saturating_add(1) / 2)
-}
-
-pub(super) fn representative_candidate_frame(group: &TimeleapCandidateGroup) -> i64 {
-    group
-        .representative_candidate()
-        .map(|candidate| candidate.frame1)
-        .unwrap_or(group.frame1_start)
-}
-
-pub(super) fn representative_frame2_ticks(group: &TimeleapCandidateGroup) -> i64 {
-    group
-        .representative_candidate()
-        .map(TimeleapCandidate::frame1_to_frame2_ticks)
-        .unwrap_or_default()
 }

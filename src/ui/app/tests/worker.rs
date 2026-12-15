@@ -32,7 +32,7 @@ fn sample_timeleap_candidate_group() -> crate::domain::timeleap::TimeleapCandida
             pre_status: status.clone(),
             post_frame: 120,
             post_sfmt_position: 120,
-            post_status: status,
+            post_status: status.into(),
             target_inputs: vec![crate::domain::timeleap::TimeleapTargetInput {
                 frame: 120,
                 tick: 60,

@@ -144,9 +144,6 @@ impl Texts {
             "猶予①" => "Streak 1",
             "猶予②" => "Streak 2",
             "F以上" => "F or more",
-            "Initial Seed・StartingFrame・NPC数・Frame1とTargetFrameを入力すると検索できます。" => {
-                "Enter the Initial Seed, StartingFrame, NPC count, Frame1, and TargetFrame to search."
-            }
             "初期SEED:" => "Initial SEED:",
             "StartingFrame:" => "StartingFrame:",
             "NPC数:" => "NPC count:",
@@ -160,6 +157,9 @@ impl Texts {
             "時間①秒数" => "Time 1 (seconds)",
             "Frame1" => "Frame1",
             "秒" => "s",
+            "秒数は0～5000秒。Frame1検索範囲の幅は最大1,000,000Fです。上限を超える値は自動補正されます。" => {
+                "Seconds: 0–5,000 seconds. The Frame1 search range can span up to 1,000,000 frames. Values above the limit are clamped."
+            }
             "Frame1とTargetFrameをセット" => "Set Frame1 and TargetFrame",
             "TargetFrameをセット" => "Set TargetFrame",
             "Offsetをセット（計算不可）" => "Set offset (unavailable)",
@@ -204,6 +204,7 @@ impl Texts {
             "再検索範囲（Frame1） ±" => "Frame1 re-search range ±",
             "予測現在地 ±" => "Predicted current position ±",
             "検索中…" => "Searching...",
+            "検索結果" => "Search results",
             "検索結果なし" => "No results",
             "ポケモン" => "Pokémon",
             "保証V数" => "Guaranteed IV count",
@@ -320,6 +321,15 @@ impl Texts {
         match self.language {
             Language::Japanese => "正常に読み込めませんでした。",
             Language::English => "The file could not be loaded.",
+        }
+    }
+
+    pub fn timeleap_result_limit_notice(self) -> &'static str {
+        match self.language {
+            Language::Japanese => "結果が多すぎるため、条件を満たす先頭10,000件のみ表示しています。",
+            Language::English => {
+                "There are too many results. Showing the first 10,000 results that meet the filters."
+            }
         }
     }
 
@@ -479,6 +489,15 @@ impl Texts {
         }
         match value {
             "候補が見つかりません" => "No candidates found".into(),
+            "検索に失敗しました。" => "Search failed.".into(),
+            "PIDを入力してください。" => "Enter a PID.".into(),
+            "PIDを確認してください。" => "Check the PID.".into(),
+            "ECを確認してください。" => "Check the EC.".into(),
+            "V個体数を確認してください。" => "Check the guaranteed IV count.".into(),
+            "固定IVを確認してください。" => "Check the fixed IVs.".into(),
+            "V個体数と固定IVを確認してください。" => {
+                "Check the guaranteed IV count and fixed IVs.".into()
+            }
             "本番中はオフセットを反映できません。" => {
                 "Offsets cannot be applied while the timer is running.".into()
             }
@@ -764,6 +783,11 @@ impl Texts {
         "Normal Timer Offsets"
     );
     text_method!(observation, "瞬き観測", "Blink observation");
+    text_method!(
+        field_observation_matching,
+        "照合中…",
+        "Matching observations..."
+    );
     text_method!(
         observation_intervals_frames,
         "瞬き間隔（F）",

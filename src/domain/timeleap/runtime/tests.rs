@@ -6,6 +6,168 @@ use super::*;
 use std::sync::atomic::AtomicBool;
 
 #[test]
+fn three_ds_reference_preserves_pre_and_post_blinks_for_all_timeleap_modes() {
+    use crate::domain::timeleap::{run_timeleap_frame1_preparation, TimeleapTimelineStart};
+
+    let seed = 0x587A_9B89;
+    let cache = ObservationCache::from_seed_for_test(seed, 40_000, 60.0);
+    let vectors = include_str!("../../../../tests/fixtures/timeleap_3dsrngtool_blinks.txt");
+    let numbers =
+        |text: &str| -> Vec<i64> { text.split(',').map(|part| part.parse().unwrap()).collect() };
+    for row in vectors
+        .lines()
+        .filter(|row| !row.starts_with('#') && !row.is_empty())
+    {
+        let parts = row.split('|').collect::<Vec<_>>();
+        let start: i64 = parts[0].parse().unwrap();
+        let mode = match parts[1] {
+            "menu" => TimeleapMode::Menu,
+            "dialogue" => TimeleapMode::Dialogue,
+            "courier" => TimeleapMode::Courier,
+            other => panic!("unknown mode {other}"),
+        };
+        let expected_tick: i64 = parts[2].parse().unwrap();
+        let mut sfmt = Sfmt::new(seed);
+        for _ in 0..start {
+            sfmt.next_u64();
+        }
+        let mut model = ModelStatus::new(6);
+        let (mut position, mut tick) = (start, 0);
+        let mut pre_blinks = Vec::new();
+        let mut pre_blinks0 = Vec::new();
+        while position < 25_507 {
+            let (used, blinks) = model.next_state(&mut sfmt);
+            position += used as i64;
+            tick += 1;
+            if blinks.contains(&5) {
+                pre_blinks.push(tick * 2);
+            }
+            if blinks.contains(&0) {
+                pre_blinks0.push(tick * 2);
+            }
+        }
+        assert_eq!((position, tick), (25_507, expected_tick), "{row}");
+        assert_eq!(
+            model
+                .remain
+                .iter()
+                .map(|v| i64::from(*v))
+                .collect::<Vec<_>>(),
+            numbers(parts[3]),
+            "{row}"
+        );
+        assert_eq!(
+            &pre_blinks[pre_blinks.len() - 3..],
+            numbers(parts[10]),
+            "{row}"
+        );
+        assert_eq!(
+            &pre_blinks0[pre_blinks0.len() - 3..],
+            numbers(parts[11]),
+            "{row}"
+        );
+
+        let config = TimeleapConfig {
+            seed,
+            start_frame: start,
+            target_frame: 25_507,
+            models: 6,
+            min_frame1_elapsed_ticks: 0,
+            max_frame1_elapsed_ticks: 0,
+            mode,
+            is_boy: true,
+            handoff_range_frames: 0,
+            courier: CourierConfig::default(),
+        };
+        let preparation = run_timeleap_frame1_preparation(
+            &config,
+            25_507,
+            &TimeleapTimelineStart::initial(start, 6),
+            &cache,
+            &AtomicBool::new(false),
+        )
+        .unwrap();
+        let candidate = &preparation.candidates[0];
+        assert_eq!(candidate.pre_status.model, model, "{row}");
+        if mode == TimeleapMode::Courier {
+            let mut courier_model = model.clone();
+            let mut courier_sfmt = sfmt.clone();
+            for _ in 0..19 {
+                courier_model.next_state(&mut courier_sfmt);
+            }
+            assert_eq!(
+                consume_courier(&mut courier_sfmt, &CourierConfig::default()),
+                parts[7].parse::<i64>().unwrap(),
+                "{row}"
+            );
+        }
+        assert_eq!(
+            candidate.post_sfmt_position,
+            parts[4].parse::<i64>().unwrap(),
+            "{row}"
+        );
+        assert_eq!(
+            candidate
+                .post_status
+                .model
+                .remain
+                .iter()
+                .map(|v| i64::from(*v))
+                .collect::<Vec<_>>(),
+            numbers(parts[5]),
+            "{row}"
+        );
+        assert_eq!(
+            candidate.post_status.fidget_cd,
+            parts[6].parse::<i32>().unwrap(),
+            "{row}"
+        );
+        let mut post = candidate.post_status.clone();
+        let mut cursor = Cursor {
+            frame: candidate.post_frame,
+            sfmt_position: candidate.post_sfmt_position,
+            tick: candidate.post_tick,
+        };
+        let mut generator = cached_sfmt_at(&cache, cursor.sfmt_position).unwrap();
+        let mut npc0 = Vec::new();
+        let mut npc5 = Vec::new();
+        while npc0.len() < 5 || npc5.len() < 5 {
+            let blinks = advance_one_tick(&mut post, &mut cursor, &mut generator);
+            if blinks.contains(&0) && npc0.len() < 5 {
+                npc0.push((cursor.tick - expected_tick) * 2);
+            }
+            if blinks.contains(&5) && npc5.len() < 5 {
+                npc5.push((cursor.tick - expected_tick) * 2);
+            }
+        }
+        assert_eq!(npc0, numbers(parts[8]), "{row}");
+        assert_eq!(npc5, numbers(parts[9]), "{row}");
+        for (model_index, expected) in [(0, &npc0), (5, &npc5)] {
+            let observed = expected
+                .iter()
+                .take(3)
+                .map(|frame| frame + expected_tick * 2)
+                .collect::<Vec<_>>();
+            let matches = matching_shift_continuations(
+                &cache,
+                candidate,
+                model_index,
+                &observed,
+                0,
+                0,
+                *observed.last().unwrap(),
+            );
+            assert!(
+                matches
+                    .iter()
+                    .any(|result| result.post_tick * 2 == observed[2]),
+                "recheck {model_index}: {row}"
+            );
+        }
+    }
+}
+
+#[test]
 fn timeleap_event_modes_advance_the_expected_logical_tick_count() {
     for (mode, expected_ticks) in [
         (TimeleapMode::Menu, 0),

@@ -639,7 +639,7 @@ pub(crate) fn predict_shift_positions(
     model: usize,
     max_ticks: usize,
 ) -> Vec<i64> {
-    let mut status = candidate.post_status.clone();
+    let mut status = candidate.post_status.to_owned_status();
     let mut cursor = Cursor {
         frame: candidate.post_frame,
         sfmt_position: candidate.post_sfmt_position,
@@ -671,7 +671,7 @@ pub(crate) fn predict_shift_times_until(
     if until_frame < candidate.post_tick.saturating_mul(2) {
         return Vec::new();
     }
-    let mut status = candidate.post_status.clone();
+    let mut status = candidate.post_status.to_owned_status();
     let mut cursor = Cursor {
         frame: candidate.post_frame,
         sfmt_position: candidate.post_sfmt_position,

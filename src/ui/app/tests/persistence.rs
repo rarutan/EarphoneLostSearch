@@ -1,6 +1,27 @@
 use super::*;
 
 #[test]
+fn locked_search_options_are_saved_without_changing_execution_settings() {
+    let mut app = UiApp::default();
+    app.field.timeleap_mode = crate::domain::timeleap::TimeleapMode::Dialogue;
+    app.field.timeleap_locked = true;
+    app.field
+        .set_timeleap_search_method(crate::domain::timeleap::TimeleapMode::Courier, true);
+    app.field.set_timeleap_search_no_dex(true);
+    let saved = app.persisted_state();
+    assert_eq!(
+        app.field.timeleap_mode,
+        crate::domain::timeleap::TimeleapMode::Dialogue
+    );
+    assert!(!app.field.timeleap_no_dex);
+    assert_eq!(
+        saved.field.timeleap.options.mode,
+        crate::domain::timeleap::TimeleapMode::Courier
+    );
+    assert!(saved.field.timeleap.options.no_dex);
+}
+
+#[test]
 fn timeleap_methods_round_trip_through_app_state_for_valid_preset() {
     use crate::domain::timeleap::TimeleapMode;
 
@@ -127,7 +148,7 @@ fn persisted_main_seed_is_copied_to_timeleap_source_at_startup() {
         .timeleap
         .target_search
         .drift_search_generation_start_frame = "70000".into();
-    saved.field.timeleap.target_search.drift_range_ticks = "31".into();
+    saved.field.timeleap.target_search.drift_range_frames = "31".into();
     saved.field.timeleap.options.direct_encounter = true;
 
     app.apply_persisted_state(saved);
@@ -153,8 +174,8 @@ fn persisted_main_seed_is_copied_to_timeleap_source_at_startup() {
         "70000"
     );
     assert_eq!(
-        app.field.confirmed_target_search_form.drift_range_ticks,
-        "31"
+        app.field.confirmed_target_search_form.drift_range_frames,
+        "30"
     );
 }
 
@@ -166,7 +187,7 @@ fn confirmed_target_drift_search_conditions_round_trip_through_app_settings() {
     app.field
         .confirmed_target_search_form
         .drift_search_generation_start_frame = "70000".into();
-    app.field.confirmed_target_search_form.drift_range_ticks = "31".into();
+    app.field.confirmed_target_search_form.drift_range_frames = "31".into();
     app.field.confirmed_target_search_form.grace_min_frames = "7".into();
 
     let saved = app.persisted_state();
@@ -190,8 +211,8 @@ fn confirmed_target_drift_search_conditions_round_trip_through_app_settings() {
         restored
             .field
             .confirmed_target_search_form
-            .drift_range_ticks,
-        "31"
+            .drift_range_frames,
+        "30"
     );
     assert_eq!(
         restored.field.confirmed_target_search_form.grace_min_frames,
@@ -213,8 +234,49 @@ fn legacy_shared_frame1_filter_values_migrate_without_losing_the_mode_value() {
 
     assert_eq!(app.field.timeleap_frame1_min, "10000");
     assert_eq!(app.field.timeleap_frame1_max, "12000");
-    assert_eq!(app.field.timeleap_seconds_min, "10000");
-    assert_eq!(app.field.timeleap_seconds_max, "12000");
+    assert_eq!(app.field.timeleap_seconds_min, "5000");
+    assert_eq!(app.field.timeleap_seconds_max, "5000");
+}
+
+#[test]
+fn restored_seconds_filter_values_are_clamped_without_changing_frame1_mode() {
+    let mut app = UiApp::default();
+    let mut saved = PersistedAppState::default();
+    saved.field.timeleap.frame1_search.filter_mode = 0;
+    saved.field.timeleap.frame1_search.seconds_min = "30".into();
+    saved.field.timeleap.frame1_search.seconds_max = "999999999999999999999999".into();
+
+    app.apply_persisted_state(saved);
+
+    assert_eq!(app.field.timeleap_seconds_min, "30");
+    assert_eq!(app.field.timeleap_seconds_max, "5000");
+    assert_eq!(app.field.timeleap_filter_mode, 0);
+}
+
+#[test]
+fn restored_frame1_search_range_is_capped_by_width_independent_of_starting_frame() {
+    let mut app = UiApp::default();
+    let mut saved = PersistedAppState::default();
+    saved.field.timeleap.source.starting_frame = "50000".into();
+    saved.field.timeleap.frame1_search.filter_mode = 1;
+    saved.field.timeleap.frame1_search.frame1_min = Some("0".into());
+    saved.field.timeleap.frame1_search.frame1_max = Some("50000000".into());
+
+    app.apply_persisted_state(saved);
+
+    assert_eq!(app.field.timeleap_frame1_min, "0");
+    assert_eq!(app.field.timeleap_frame1_max, "1000000");
+
+    let mut high_saved = PersistedAppState::default();
+    high_saved.field.timeleap.source.starting_frame = "400".into();
+    high_saved.field.timeleap.frame1_search.filter_mode = 1;
+    high_saved.field.timeleap.frame1_search.frame1_min = Some("49000000".into());
+    high_saved.field.timeleap.frame1_search.frame1_max = Some("50000000".into());
+
+    app.apply_persisted_state(high_saved);
+
+    assert_eq!(app.field.timeleap_frame1_min, "49000000");
+    assert_eq!(app.field.timeleap_frame1_max, "50000000");
 }
 
 #[test]

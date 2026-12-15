@@ -1,6 +1,85 @@
 use super::*;
 
 #[test]
+fn locked_search_uses_its_own_method_and_no_dex_without_changing_execution() {
+    let mut state = FieldState::default();
+    state.timeleap_enabled = true;
+    state.timeleap_locked = true;
+    state.timeleap_stage = TimeleapStage::Succeeded;
+    state.timeleap_mode = TimeleapMode::Dialogue;
+    state.set_timeleap_search_method(TimeleapMode::Courier, false);
+    state.set_timeleap_search_no_dex(true);
+    state.timeleap_search_category = state.timeleap_courier_category();
+    state.timeleap_source_inputs_initialized = true;
+    state.timeleap_source_seed = "12345678".into();
+    state.timeleap_source_starting_frame = "480".into();
+    state.timeleap_source_npc_count = "1".into();
+    state.timeleap_source_frame1 = "500".into();
+    state.timeleap_generation_start_frame = "900".into();
+    state.timeleap_consider_delay_enabled = true;
+    state.timeleap_consider_delay_frames = "42".into();
+    state.target_consumption = "1000".into();
+    state.commit_target_input().unwrap();
+    let (key, _) = state.prepare_timeleap_candidate_search(60.0).unwrap();
+    assert_eq!(key.config.mode, TimeleapMode::Courier);
+    assert!(key.consider_delay.unwrap().courier.no_dex);
+    let (_, request, _) = state.begin_confirmed_target_search().unwrap();
+    assert_eq!(request.source_config.unwrap().mode, TimeleapMode::Courier);
+    assert!(request.consider_delay.unwrap().courier.no_dex);
+    assert_eq!(state.timeleap_mode, TimeleapMode::Dialogue);
+    assert!(!state.timeleap_no_dex);
+}
+
+#[test]
+fn standalone_single_target_result_does_not_change_main_target() {
+    let mut state = FieldState::default();
+    state.timeleap_source_inputs_initialized = true;
+    state.timeleap_source_seed = "12345678".into();
+    state.timeleap_source_starting_frame = "480".into();
+    state.timeleap_source_npc_count = "1".into();
+    state.timeleap_source_frame1 = "500".into();
+    state.timeleap_generation_start_frame = "900".into();
+    state.target_consumption = "1000".into();
+    state.commit_target_input().unwrap();
+    let (generation, request, _) = state.begin_confirmed_target_search().unwrap();
+    let row = crate::domain::timeleap::ConfirmedTargetSearchRow {
+        frame1: 500,
+        target_frame: 998,
+        drift_frames: -2,
+        grace_frames: 2,
+        generation_start_frame: Some(900),
+    };
+    assert!(!state.apply_confirmed_target_search_result(
+        generation,
+        &request,
+        Ok(crate::domain::timeleap::ConfirmedTargetSearchResult::from_rows(vec![row], None)),
+    ));
+    assert_eq!(state.committed_target_frame(), Some(1000));
+}
+
+#[test]
+fn rechecked_timeline_does_not_auto_apply_a_different_search_source() {
+    let mut state = confirmed_target_search_state();
+    let original = state.committed_target_frame();
+    state.timeleap_source_starting_frame = "481".into();
+    state.timeleap_source_frame1 = "500".into();
+    let (generation, request, _) = state.begin_confirmed_target_search().unwrap();
+    let row = crate::domain::timeleap::ConfirmedTargetSearchRow {
+        frame1: 500,
+        target_frame: 998,
+        drift_frames: -2,
+        grace_frames: 2,
+        generation_start_frame: Some(900),
+    };
+    assert!(!state.apply_confirmed_target_search_result(
+        generation,
+        &request,
+        Ok(crate::domain::timeleap::ConfirmedTargetSearchResult::from_rows(vec![row], None)),
+    ));
+    assert_eq!(state.committed_target_frame(), original);
+}
+
+#[test]
 fn confirmed_target_search_requires_adoption_and_rejects_stale_or_changes_only_target() {
     let mut unconfirmed = FieldState::default();
     assert!(unconfirmed.begin_confirmed_target_search().is_err());
@@ -12,7 +91,7 @@ fn confirmed_target_search_requires_adoption_and_rejects_stale_or_changes_only_t
     state
         .confirmed_target_search_form
         .drift_search_generation_start_frame = "950".into();
-    state.confirmed_target_search_form.drift_range_ticks = "4".into();
+    state.confirmed_target_search_form.drift_range_frames = "4".into();
     let confirmed_frame1 = state.timeleap_confirmed_frame1;
     let generation_start = state.timeleap_generation_start_frame.clone();
     let (generation, request, _) = state
@@ -321,7 +400,7 @@ fn frame1_offset_uses_candidate_ticks_across_frame_parity() {
         pre_status: status.clone(),
         post_frame: frame1,
         post_sfmt_position: frame1,
-        post_status: status.clone(),
+        post_status: status.clone().into(),
         target_inputs: Vec::new().into(),
     };
     state.timeleap_candidate_groups = vec![TimeleapCandidateGroup {
@@ -383,7 +462,7 @@ fn standalone_target_search_snapshot_uses_editable_source_without_adoption() {
         .commit_target_input()
         .expect("baseline TargetFrame input is valid");
     state.confirmed_target_search_form.initialized = true;
-    state.confirmed_target_search_form.drift_range_ticks = "20".into();
+    state.confirmed_target_search_form.drift_range_frames = "20".into();
     state.confirmed_target_search_form.grace_min_frames = "0".into();
     state.confirmed_target_search_form.status = ConfirmedTargetSearchStatus::Results(vec![
         crate::domain::timeleap::ConfirmedTargetSearchRow {

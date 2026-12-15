@@ -55,6 +55,7 @@ impl FieldState {
             return;
         }
         self.timeleap_stage = TimeleapStage::Off;
+        self.release_timeleap_search_options();
         self.timeleap_locked = false;
         self.target_input_locked = false;
         self.timeleap_execution_candidates.clear();
@@ -427,7 +428,11 @@ impl FieldState {
         // Carry that baseline into the provisional Target clock so the same
         // correction is not applied a second time after adoption.
         let consumed_adjustment = self.adjust;
-        if !self.adopt_timeleap_candidate(candidate, adopted_at) {
+        let anchor = self
+            .timeleap_frame1_deadline
+            .filter(|deadline| *deadline <= adopted_at)
+            .unwrap_or(adopted_at);
+        if !self.adopt_timeleap_candidate(candidate, anchor) {
             return false;
         }
         self.sync_timeleap_source_frame1_from_reset_value();
@@ -528,9 +533,10 @@ impl FieldState {
             self.timeleap_stage = TimeleapStage::Failed;
             return false;
         };
-        let runtime = TimeleapContinuation::from(&candidate.post_status);
+        let post_status = candidate.post_status.to_owned_status();
+        let runtime = TimeleapContinuation::from(&post_status);
         let cursor = TimelineCursor {
-            status: candidate.post_status.model,
+            status: post_status.model,
             stream_cursor: candidate.post_sfmt_position,
             consumption: candidate.post_sfmt_position,
             tick: candidate.post_tick,
@@ -674,7 +680,8 @@ impl FieldState {
             fidget_cd: runtime.fidget_cd,
             is_boy: runtime.is_boy,
             raining: runtime.raining,
-        };
+        }
+        .into();
         self.timeleap_execution_candidates = vec![candidate];
         self.clear_notice();
         self.timeleap_stage = TimeleapStage::Recheck;

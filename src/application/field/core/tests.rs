@@ -576,6 +576,209 @@ fn npc_model_conversion_only_moves_forward_from_candidate_start() {
 }
 
 #[test]
+fn npc_model_wrap_checks_each_crossed_special_boundary() {
+    let safe = SearchValues::new(500, vec![1; 8]);
+    assert_eq!(
+        wrapped_start_for_requested_model(500, 0, 5, 6, &safe),
+        Some(501)
+    );
+    assert_eq!(
+        wrapped_start_for_requested_model(500, 1, 4, 6, &safe),
+        Some(503)
+    );
+    assert_eq!(wrapped_start_for_requested_model(500, 4, 1, 6, &safe), None);
+    assert_eq!(wrapped_start_for_requested_model(500, 0, 6, 6, &safe), None);
+
+    for boundary in 0..3 {
+        let mut values = vec![1; 8];
+        values[boundary] = 128;
+        assert_eq!(
+            wrapped_start_for_requested_model(500, 1, 4, 6, &SearchValues::new(500, values)),
+            None,
+            "special output at crossed position {}",
+            500 + boundary
+        );
+    }
+    let mut endpoint = vec![1; 8];
+    endpoint[3] = 128;
+    assert_eq!(
+        wrapped_start_for_requested_model(500, 1, 4, 6, &SearchValues::new(500, endpoint)),
+        Some(503)
+    );
+    assert_eq!(
+        wrapped_start_for_requested_model(500, 1, 4, 6, &SearchValues::new(500, vec![1; 2])),
+        None
+    );
+}
+
+#[test]
+fn npc_model_wrap_preserves_independent_state_through_frame1_preparation() {
+    use crate::domain::timeleap::{
+        run_timeleap_frame1_preparation, CourierConfig, TimeleapConfig, TimeleapMode,
+    };
+
+    let seed = 0x587A_9B89;
+    let config = FieldConfig {
+        seed,
+        range_start: 486,
+        range_end: 2_000,
+        models: 6,
+        target_model: 5,
+        observed_intervals: vec![110, 776, 72],
+        tolerance: 0,
+        target_consumption: None,
+    };
+    let raw_config = reference_tick_config(&config);
+    let values = SearchValues::new(486, generate_u64_values_from(seed, 486, 20_000));
+    assert_eq!(
+        candidate_start_positions_with_span(486, 2000, 30, &values),
+        vec![486, 504]
+    );
+    let raw = search_v12_start_all_models(504, &raw_config, &config, &values, true, true, None);
+    let original = raw
+        .into_iter()
+        .find(|result| {
+            result.observed_model == 0 && result.target_consumptions == [914, 1133, 3020, 3150]
+        })
+        .expect("matching NPC0 observations");
+    let resolved = resolve_observed_model_candidates(
+        vec![original.clone()],
+        &config,
+        &raw_config,
+        &values,
+        None,
+    );
+    let candidate = resolved
+        .iter()
+        .find(|result| result.start_consumption == 505 && result.observed_model == 5)
+        .expect("wrapped NPC5 candidate");
+    assert_eq!(candidate.target_consumptions, original.target_consumptions);
+    assert_eq!(candidate.intervals, original.intervals);
+    assert_ne!(
+        candidate.target_cursor.as_ref().unwrap().status,
+        original.target_cursor.as_ref().unwrap().status
+    );
+
+    let start = candidate
+        .timeleap_timeline_start()
+        .expect("confirmed timeline cursor");
+    let leap_config = TimeleapConfig {
+        seed,
+        start_frame: start.frame,
+        target_frame: 25_507,
+        models: 6,
+        min_frame1_elapsed_ticks: 0,
+        max_frame1_elapsed_ticks: 0,
+        mode: TimeleapMode::Dialogue,
+        is_boy: true,
+        handoff_range_frames: 0,
+        courier: CourierConfig::default(),
+    };
+    let cache = ObservationCache::from_seed_for_test(seed, 30_000, 60.0);
+    let searched = search_v12_with_cache_cancelable_with_span(&config, &cache, true, 30, None)
+        .expect("full initial-branch search");
+    assert!(searched.iter().any(|result| result.start_consumption == 505
+        && result.observed_model == 5
+        && result.target_consumptions == [914, 1133, 3020, 3150]));
+    let prep = run_timeleap_frame1_preparation(
+        &leap_config,
+        25_507,
+        &start,
+        &cache,
+        &AtomicBool::new(false),
+    )
+    .expect("Frame1 preparation");
+    let candidate = prep
+        .candidates
+        .iter()
+        .find(|candidate| candidate.frame1 == 25_507)
+        .expect("Frame1 candidate");
+    assert_eq!(candidate.pre_status.model.remain, vec![1, 1, 1, 1, 1, 10]);
+    let mut expected_status = candidate.pre_status.model.clone();
+    let mut sfmt = Sfmt::new(seed);
+    for _ in 0..25_507 {
+        sfmt.next_u64();
+    }
+    let mut expected_position = 25_507;
+    for _ in 0..2 {
+        expected_position += expected_status.next_state(&mut sfmt).0 as i64;
+    }
+    sfmt.next_u64();
+    expected_position += 1;
+    expected_position += expected_status.next_state(&mut sfmt).0 as i64;
+    assert_eq!(candidate.post_status.model, expected_status);
+    assert_eq!(candidate.post_sfmt_position, expected_position);
+    assert_eq!(candidate.post_tick, candidate.frame1_tick + 3);
+}
+
+#[test]
+fn npc_model_wrap_rejection_keeps_mismatch_and_other_valid_candidate() {
+    let seed = 0x587A_9B89;
+    let config = FieldConfig {
+        seed,
+        range_start: 486,
+        range_end: 2_000,
+        models: 6,
+        target_model: 5,
+        observed_intervals: vec![110, 776, 72],
+        tolerance: 0,
+        target_consumption: None,
+    };
+    let raw_config = reference_tick_config(&config);
+    let values = SearchValues::new(486, generate_u64_values_from(seed, 486, 20_000));
+    let raw = search_v12_start_all_models(504, &raw_config, &config, &values, true, true, None);
+    let original = raw
+        .into_iter()
+        .find(|result| {
+            result.observed_model == 0 && result.target_consumptions == [914, 1133, 3020, 3150]
+        })
+        .unwrap();
+    let mut blocked_values = values.values.clone();
+    blocked_values[504 - 486] = 128;
+    let blocked = SearchValues::new(486, blocked_values);
+    let rejected = resolve_observed_model_candidates(
+        vec![original.clone()],
+        &config,
+        &raw_config,
+        &blocked,
+        None,
+    );
+    let mut state = FieldState::default();
+    state.target_model = "5".into();
+    state.results = rejected.clone();
+    assert_eq!(state.selected_npc_number_match(), Some(false));
+    assert_eq!(rejected[0].observed_model, 0);
+
+    let mut narrow_config = config.clone();
+    narrow_config.range_end = 504;
+    let outside_range = resolve_observed_model_candidates(
+        vec![original.clone()],
+        &narrow_config,
+        &raw_config,
+        &values,
+        None,
+    );
+    assert_eq!(outside_range[0].observed_model, 0);
+
+    let valid = search_v12_start_all_models(505, &raw_config, &config, &values, true, true, None)
+        .into_iter()
+        .find(|result| {
+            result.observed_model == 5 && result.target_consumptions == original.target_consumptions
+        })
+        .unwrap();
+    let accepted = resolve_observed_model_candidates(
+        vec![original, valid],
+        &config,
+        &raw_config,
+        &blocked,
+        None,
+    );
+    state.results = accepted;
+    assert_eq!(state.selected_npc_number_match(), Some(true));
+    assert_eq!(state.results[0].start_consumption, 505);
+}
+
+#[test]
 fn npc_model_conversion_rebuilds_a_matching_timeline() {
     let base = 480_i64;
     let models = 13_usize;

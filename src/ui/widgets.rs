@@ -527,7 +527,7 @@ pub(crate) fn consumption_spinner(
     changed
 }
 
-/// 補正用の横向きFrameスピナー。表示は`← 0F →`とし、既存の
+/// 補正用の横向きFrameスピナー。表示は`− 0F +`とし、既存の
 /// キーボード上下・マウスホイール操作も縦向きスピナーと共有する。
 pub(crate) fn horizontal_frame_spinner(
     ui: &mut egui::Ui,
@@ -546,7 +546,7 @@ pub(crate) fn horizontal_frame_spinner(
         .inner_margin(egui::Margin::same(0.0));
     frame.show(ui, |ui| {
         ui.horizontal(|ui| {
-            let left = ui.add_enabled(enabled, egui::Button::new("←").small());
+            let left = ui.add_enabled(enabled, egui::Button::new("−").small());
             hovered |= left.hovered();
             if left.clicked() {
                 adjust_frame_text(value, -step);
@@ -572,7 +572,7 @@ pub(crate) fn horizontal_frame_spinner(
                 }
             }
             ui.label("F");
-            let right = ui.add_enabled(enabled, egui::Button::new("→").small());
+            let right = ui.add_enabled(enabled, egui::Button::new("+").small());
             hovered |= right.hovered();
             if right.clicked() {
                 adjust_frame_text(value, step);
@@ -710,6 +710,54 @@ pub(crate) fn bounded_integer_text_edit(
     response
 }
 
+pub(crate) fn clamped_integer_text_edit(
+    ui: &mut egui::Ui,
+    value: &mut String,
+    width: f32,
+    min: i64,
+    max: i64,
+) -> egui::Response {
+    let original = value.clone();
+    let mut edited = original.clone();
+    let mut response = ui.add(
+        egui::TextEdit::singleline(&mut edited)
+            .id_salt(value as *const String)
+            .desired_width(width)
+            .horizontal_align(egui::Align::Max),
+    );
+    if response.changed() {
+        if let Some(clamped) = clamp_integer_text(&edited, min, max) {
+            *value = clamped;
+        } else {
+            *value = original;
+            response.changed = false;
+        }
+    }
+    response
+}
+
+fn clamp_integer_text(value: &str, min: i64, max: i64) -> Option<String> {
+    if value.is_empty() {
+        return Some(String::new());
+    }
+    if !value.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+
+    let parsed = value.bytes().fold(0_i64, |number, byte| {
+        number
+            .saturating_mul(10)
+            .saturating_add(i64::from(byte - b'0'))
+    });
+    if parsed < min {
+        None
+    } else if parsed > max {
+        Some(max.to_string())
+    } else {
+        Some(value.to_owned())
+    }
+}
+
 fn is_within_integer_range(value: &str, min: i64, max: i64) -> bool {
     value.is_empty()
         || value
@@ -807,8 +855,28 @@ pub(crate) fn install_japanese_font(ctx: &egui::Context) {
 #[cfg(test)]
 mod tests {
     use super::{
-        apply_color_scheme, fixed_group_panel, is_within_integer_range, npc_spinner, ColorScheme,
+        apply_color_scheme, clamp_integer_text, fixed_group_panel, is_within_integer_range,
+        npc_spinner, ColorScheme,
     };
+
+    #[test]
+    fn integer_clamp_caps_large_values_and_preserves_editable_or_invalid_values() {
+        assert_eq!(
+            clamp_integer_text("5001", 0, 5_000).as_deref(),
+            Some("5000")
+        );
+        assert_eq!(
+            clamp_integer_text("999999999999999999999999", 0, 5_000).as_deref(),
+            Some("5000")
+        );
+        assert_eq!(
+            clamp_integer_text("0007", 0, 5_000).as_deref(),
+            Some("0007")
+        );
+        assert_eq!(clamp_integer_text("", 0, 5_000).as_deref(), Some(""));
+        assert_eq!(clamp_integer_text("-1", 0, 5_000), None);
+        assert_eq!(clamp_integer_text("12x", 0, 5_000), None);
+    }
 
     #[test]
     fn npc_spinner_step_button_changes_value_and_respects_disabled_state() {

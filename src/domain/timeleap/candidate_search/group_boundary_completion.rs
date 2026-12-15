@@ -8,6 +8,7 @@ pub(super) struct BoundaryCandidates {
     pub(super) reaches_chunk_edge: bool,
 }
 
+#[cfg(test)]
 pub(super) fn take_contiguous_prefix(
     candidates: Vec<TimeleapCandidate>,
     chunk: Frame1CandidateRange,
@@ -112,7 +113,7 @@ mod tests {
             pre_status: status.clone(),
             post_frame: target_frame,
             post_sfmt_position: target_frame,
-            post_status: status,
+            post_status: status.into(),
             target_inputs: Arc::from([TimeleapTargetInput {
                 frame: target_frame,
                 tick: tick + 20,

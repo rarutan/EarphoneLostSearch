@@ -385,6 +385,15 @@ fn frame1_preview_validity_ignores_live_cursor_advancement() {
     assert!(state.timeleap_frame1_preview_matches_current());
     assert!(state.timer_start.is_some());
 
+    // Menu's Frame1 transition does not use courier settings or No Dex.
+    // Search-only edits must not cancel a completed execution preview.
+    state.timeleap_no_dex = true;
+    state.timeleap_courier_iv_count = "1".into();
+    assert!(!state.courier_condition_changed());
+    assert!(state.timeleap_frame1_preview_matches_current());
+    assert_eq!(state.timeleap_frame1_preview_generation(), generation);
+    assert!(state.timer_start.is_some());
+
     state.timeleap_frame1_input = "1002".into();
     assert!(!state.timeleap_frame1_preview_matches_current());
     assert!(state.timeleap_frame1_preview_is_stale());
@@ -470,6 +479,50 @@ fn unreachable_frame1_result_is_stable_until_inputs_are_invalidated() {
         TimeleapFrame1PreviewReconciliation::Stable,
         "Pending is scheduled by the worker runner, not invalidated again by reconciliation"
     );
+}
+
+#[test]
+fn courier_preview_depends_on_generation_profile_not_delay_flags() {
+    let mut state = FieldState::empty_timeline_for_test();
+    state.timeleap_enabled = true;
+    state.timeleap_mode = TimeleapMode::Courier;
+    state.timeleap_frame1_input = "1000".into();
+    let config = TimeleapConfig {
+        seed: 1,
+        start_frame: 0,
+        target_frame: 1000,
+        models: 1,
+        min_frame1_elapsed_ticks: 0,
+        max_frame1_elapsed_ticks: 0,
+        mode: TimeleapMode::Courier,
+        is_boy: true,
+        handoff_range_frames: 98,
+        courier: CourierConfig::default(),
+    };
+    state.timeleap_frame1_preview_state =
+        TimeleapFrame1PreviewState::Ready(TimeleapFrame1Preview {
+            config,
+            frame1: 1000,
+            target_frame: None,
+            start: crate::domain::timeleap::TimeleapTimelineStart::initial(0, 1),
+            preparation: crate::domain::timeleap::TimeleapFrame1Preparation {
+                nominal_frame1: 1000,
+                nominal_tick: 500,
+                candidates: Vec::new(),
+            },
+        });
+    let generation = state.timeleap_frame1_preview_generation();
+    state.timeleap_no_dex = true;
+    state.timeleap_courier_your_id = true;
+    state.timeleap_courier_is_egg = true;
+    assert!(!state.courier_condition_changed());
+    assert!(state.timeleap_frame1_preview_matches_current());
+    assert_eq!(state.timeleap_frame1_preview_generation(), generation);
+    state.timeleap_courier_iv_count = "1".into();
+    assert!(state.courier_condition_changed());
+    assert!(!state.timeleap_frame1_preview_is_pending());
+    state.invalidate_timeleap_frame1_preview();
+    assert!(state.timeleap_frame1_preview_is_pending());
 }
 
 #[test]
@@ -796,6 +849,26 @@ fn cancelling_ready_unlocks_inputs_without_clearing_observation_or_timer() {
 }
 
 #[test]
+fn cancelling_ready_keeps_search_options_edited_during_execution() {
+    let mut state = FieldState::default();
+    state.timeleap_stage = TimeleapStage::Frame1Waiting;
+    state.timeleap_locked = true;
+    state.timeleap_mode = TimeleapMode::Dialogue;
+    state.set_timeleap_search_method(TimeleapMode::Courier, true);
+    state.set_timeleap_search_no_dex(true);
+    assert_eq!(state.timeleap_mode, TimeleapMode::Dialogue);
+
+    state.cancel_timeleap_ready();
+
+    assert_eq!(state.timeleap_mode, TimeleapMode::Courier);
+    assert_eq!(
+        state.timeleap_search_method(),
+        (TimeleapMode::Courier, true)
+    );
+    assert!(state.timeleap_no_dex);
+}
+
+#[test]
 fn frame1_passage_unlocks_only_the_research_range_among_timeleap_settings() {
     let mut state = FieldState::default();
     state.timeleap_enabled = true;
@@ -850,7 +923,7 @@ fn manual_frame1_candidate_can_start_without_candidate_table_results() {
         pre_status: status.clone(),
         post_frame: 10_000,
         post_sfmt_position: 10_000,
-        post_status: status,
+        post_status: status.into(),
         target_inputs: vec![crate::domain::timeleap::TimeleapTargetInput {
             frame: 10_000,
             tick: 5_000,

@@ -75,6 +75,7 @@ pub(crate) struct FieldUiActions {
     pub confirmed_target_search_requested: bool,
     pub confirmed_target_search_cancel_requested: bool,
     pub confirmed_target_search_row: Option<crate::domain::timeleap::ConfirmedTargetSearchRow>,
+    pub timeleap_candidate_to_set: Option<(i64, i64)>,
     pub confirmed_target_offset_drift_frames: Option<i64>,
     pub timeleap_frame1_offset_frame: Option<i64>,
     pub timeleap_enabled_changed: bool,
@@ -108,6 +109,7 @@ impl Default for FieldUiActions {
             confirmed_target_search_requested: false,
             confirmed_target_search_cancel_requested: false,
             confirmed_target_search_row: None,
+            timeleap_candidate_to_set: None,
             confirmed_target_offset_drift_frames: None,
             timeleap_frame1_offset_frame: None,
             timeleap_enabled_changed: false,
@@ -514,6 +516,7 @@ pub(crate) fn field_ui(
             actions.confirmed_target_search_cancel_requested =
                 settings_actions.confirmed_target_search_cancel_requested;
             actions.confirmed_target_search_row = settings_actions.confirmed_target_search_row;
+            actions.timeleap_candidate_to_set = settings_actions.timeleap_candidate_to_set;
             actions.confirmed_target_offset_drift_frames =
                 settings_actions.confirmed_target_offset_drift_frames;
             actions.timeleap_frame1_offset_frame = settings_actions.frame1_offset_to_set;

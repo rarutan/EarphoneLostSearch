@@ -21,16 +21,24 @@ impl UiApp {
         {
             return;
         }
-        if self.field.search_exhausted {
-            return;
-        }
         // 初回検索で候補が得られた後は、StartingFrameから全Timelineを作り直さず
         // 次の瞬き1回分だけ候補を延長する。初回検索中は再利用可能な状態がないため、
         // 再検索要求として扱う。
+        let was_search_exhausted = self.field.search_exhausted;
         let had_candidates = !self.field.results.is_empty();
         let search_running = self.jobs.field_generation.is_running();
+        let previous_observation_count = self.field.observed.len();
         let previous_interval_count = self.field.intervals.len();
         self.field.observe(self.state.fps_value());
+        if self.field.observed.len() == previous_observation_count {
+            // 観測上限などで入力が受理されなかった場合、古い失敗状態を保ち、
+            // 重複検索も開始しない。
+            return;
+        }
+        if was_search_exhausted {
+            // 候補なし後の瞬きはログとして残すだけで、同じ条件の検索は再実行しない。
+            return;
+        }
         if had_candidates && !search_running && previous_interval_count >= 2 {
             let expected = self.field.intervals.last().copied().unwrap_or_default();
             let survivors = self.field.advance_candidates_by_interval(expected);

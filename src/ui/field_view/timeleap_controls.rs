@@ -78,7 +78,7 @@ pub(super) fn timeleap_main_controls_ui(
 pub(super) fn timeleap_main_controls_ui_with_texts(
     ui: &mut egui::Ui,
     state: &mut FieldState,
-    fps: f64,
+    _fps: f64,
     row_width: f32,
     color_scheme: ColorScheme,
     texts: &Texts,
@@ -113,17 +113,8 @@ pub(super) fn timeleap_main_controls_ui_with_texts(
             if enabled_changed {
                 actions.enabled_changed = true;
                 actions.frame1_preview_requested = true;
-                if state.timeleap_enabled {
-                    state.select_timeleap_frame1_timer();
-                    state.invalidate_timeleap_frame1_preview();
-                } else {
-                    state.clear_timeleap_candidates();
+                if !state.timeleap_enabled {
                     actions.search_cancel_requested = true;
-                    if state.timer_kind() == FieldTimerKind::Target
-                        && state.start_target_timer(fps).is_err()
-                    {
-                        state.normalize_timer_kind(fps);
-                    }
                 }
             }
             let response = ui.add_enabled_ui(state.can_edit_timeleap_frame1_input(), |ui| {
@@ -132,7 +123,6 @@ pub(super) fn timeleap_main_controls_ui_with_texts(
             layout.frame1 = response.inner.rect;
             if response.inner.changed() && state.timeleap_enabled {
                 state.sync_timeleap_source_frame1_from_main();
-                state.invalidate_timeleap_frame1_preview();
                 actions.frame1_preview_requested = true;
             }
             let frame1_status = if state.timeleap_enabled {
@@ -192,10 +182,12 @@ pub(super) fn timeleap_main_controls_ui_with_texts(
                 && !state.timeleap_lifecycle_policy().configuration_locked
                 && !state.timeleap_frame1_preparing,
             |ui| {
-                let mut method = crate::application::field::TimeleapMethodSelection::from_state(
-                    state.timeleap_mode,
-                    state.timeleap_is_boy,
-                );
+                let selected_method =
+                    crate::application::field::TimeleapMethodSelection::from_state(
+                        state.timeleap_mode,
+                        state.timeleap_is_boy,
+                    );
+                let mut method = selected_method;
                 let combo = egui::ComboBox::from_id_salt("main-timeleap-method")
                     .selected_text(texts.timeleap_method(method))
                     .width((row_width * 0.5).max(170.0))
@@ -222,8 +214,7 @@ pub(super) fn timeleap_main_controls_ui_with_texts(
                         );
                     });
                 method_rect = combo.response.rect;
-                let (mode, is_boy) = method.state_values();
-                if mode != state.timeleap_mode || is_boy != state.timeleap_is_boy {
+                if method != selected_method {
                     actions.frame1_preview_requested |=
                         apply_timeleap_method_selection(state, method);
                 }
@@ -323,6 +314,7 @@ pub(crate) fn timeleap_window_keepalive_ui(
         confirmed_target_search_cancel_requested: settings_actions
             .confirmed_target_search_cancel_requested,
         confirmed_target_search_row: settings_actions.confirmed_target_search_row,
+        timeleap_candidate_to_set: settings_actions.timeleap_candidate_to_set,
         confirmed_target_offset_drift_frames: settings_actions.confirmed_target_offset_drift_frames,
         timeleap_frame1_offset_frame: settings_actions.frame1_offset_to_set,
         ..Default::default()

@@ -118,10 +118,10 @@ pub(super) fn timeleap_category_pokemon_method_controls(
         actions.preview_requested |= apply_timeleap_preset_selection(state);
     }
 
-    let mut method = crate::application::field::TimeleapMethodSelection::from_state(
-        state.timeleap_mode,
-        state.timeleap_is_boy,
-    );
+    let (search_mode, search_is_boy) = state.timeleap_search_method();
+    let selected_method =
+        crate::application::field::TimeleapMethodSelection::from_state(search_mode, search_is_boy);
+    let mut method = selected_method;
     ui.label(texts.ui_label("Timeleap方式"));
     let _method_response = egui::ComboBox::from_id_salt(("confirmed-target-method", id_scope))
         .selected_text(texts.timeleap_method(method))
@@ -151,48 +151,52 @@ pub(super) fn timeleap_category_pokemon_method_controls(
         });
     #[cfg(test)]
     actions.combo_rects.push(_method_response.response.rect);
-    let (mode, is_boy) = method.state_values();
-    if mode != state.timeleap_mode || is_boy != state.timeleap_is_boy {
+    if method != selected_method {
         actions.preview_requested |= apply_timeleap_method_selection(state, method);
     }
     actions
 }
 
 fn apply_timeleap_category_selection(state: &mut FieldState, courier_category: usize) -> bool {
+    let previous_method = state.timeleap_search_method();
     state.timeleap_search_preset = 0;
     if state.timeleap_search_category == courier_category {
-        state.timeleap_mode = TimeleapMode::Courier;
+        state.set_timeleap_search_method(TimeleapMode::Courier, previous_method.1);
         state.refresh_timeleap_courier_delay();
     } else if let Some(preset) = crate::domain::fixed_rng_catalog::selected_preset_for(
         state.timeleap_game_edition,
         state.timeleap_search_category,
         0,
     ) {
-        state.apply_timeleap_preset(preset);
+        state.apply_timeleap_search_preset(preset);
     }
-    state.invalidate_timeleap_frame1_preview_after_input_change()
+    previous_method != state.timeleap_search_method()
+        && state.timeleap_frame1_preview_should_refresh()
 }
 
 fn apply_timeleap_preset_selection(state: &mut FieldState) -> bool {
+    let previous_method = state.timeleap_search_method();
     if let Some(preset) = crate::domain::fixed_rng_catalog::selected_preset_for(
         state.timeleap_game_edition,
         state.timeleap_search_category,
         state.timeleap_search_preset,
     ) {
-        state.apply_timeleap_preset(preset);
+        state.apply_timeleap_search_preset(preset);
     }
-    state.invalidate_timeleap_frame1_preview_after_input_change()
+    previous_method != state.timeleap_search_method()
+        && state.timeleap_frame1_preview_should_refresh()
 }
 
 pub(super) fn apply_timeleap_method_selection(
     state: &mut FieldState,
     method: crate::application::field::TimeleapMethodSelection,
 ) -> bool {
-    (state.timeleap_mode, state.timeleap_is_boy) = method.state_values();
+    let (mode, is_boy) = method.state_values();
+    state.set_timeleap_search_method(mode, is_boy);
     if state.timeleap_is_courier_category() {
         state.refresh_timeleap_courier_delay();
     }
-    state.invalidate_timeleap_frame1_preview_after_input_change()
+    state.timeleap_frame1_preview_should_refresh()
 }
 
 pub(super) fn timeleap_search_options_ui(
@@ -217,16 +221,18 @@ pub(super) fn timeleap_search_options_ui(
         });
     });
     ui.horizontal(|ui| {
-        let no_dex_response = ui.add_enabled_ui(state.timeleap_uses_courier_method(), |ui| {
-            ui.checkbox(&mut state.timeleap_no_dex, "No Dex")
+        let mut search_no_dex = state.timeleap_search_no_dex();
+        let no_dex_response = ui.add_enabled_ui(state.timeleap_search_uses_courier(), |ui| {
+            ui.checkbox(&mut search_no_dex, "No Dex")
         });
         #[cfg(test)]
         {
             actions.no_dex_rect = Some(no_dex_response.inner.rect);
         }
-        actions.preview_requested = no_dex_response.inner.changed()
-            && state.timeleap_uses_courier_method()
-            && state.courier_condition_changed();
+        if no_dex_response.inner.changed() {
+            state.set_timeleap_search_no_dex(search_no_dex);
+            actions.preview_requested = state.courier_condition_changed();
+        }
 
         let _direct_encounter = ui.add_enabled_ui(
             super::timeleap_controls::main_timeleap_direct_encounter_enabled(state),
@@ -503,6 +509,7 @@ pub(super) fn confirmed_target_search_tab_ui_with_worker_running(
     preview_requested |= metadata.frame1_preview_requested;
     ui.separator();
     state.initialize_confirmed_target_search_form();
+    state.clamp_confirmed_target_drift_range_frames();
 
     let content_width = ui.available_width();
     let content_height = ui.available_height();
@@ -527,8 +534,7 @@ pub(super) fn confirmed_target_search_tab_ui_with_worker_running(
                 preview_requested |= selection_controls.preview_requested;
                 #[cfg(test)]
                 selection_combo_rects.extend(selection_controls.combo_rects);
-                preview_requested |=
-                    timeleap_search_options_ui(ui, state, texts).preview_requested;
+                preview_requested |= timeleap_search_options_ui(ui, state, texts).preview_requested;
                 let _separator_response = ui.separator();
                 #[cfg(test)]
                 {
@@ -541,11 +547,9 @@ pub(super) fn confirmed_target_search_tab_ui_with_worker_running(
                     texts,
                     |ui| {
                         ui.add(
-                            egui::TextEdit::singleline(
-                                &mut state.timeleap_generation_start_frame,
-                            )
-                            .desired_width(103.0)
-                            .horizontal_align(egui::Align::Max),
+                            egui::TextEdit::singleline(&mut state.timeleap_generation_start_frame)
+                                .desired_width(103.0)
+                                .horizontal_align(egui::Align::Max),
                         )
                     },
                 );
@@ -553,29 +557,38 @@ pub(super) fn confirmed_target_search_tab_ui_with_worker_running(
                 {
                     generation_start_row_rects = _generation_start_row;
                 }
-                ui.horizontal(|ui| {
-                    let form = &mut state.confirmed_target_search_form;
-                    ui.checkbox(
-                        &mut form.drift_search_enabled,
-                        texts.ui_label("ズレ検索"),
-                    );
-                    ui.add_enabled_ui(
-                        form.drift_search_enabled,
-                        |ui| {
+                let (drift_range_changed, drift_range_committed) = ui
+                    .horizontal(|ui| {
+                        let form = &mut state.confirmed_target_search_form;
+                        ui.checkbox(&mut form.drift_search_enabled, texts.ui_label("ズレ検索"));
+                        ui.add_enabled_ui(form.drift_search_enabled, |ui| {
                             ui.add(
                                 egui::TextEdit::singleline(
                                     &mut form.drift_search_generation_start_frame,
                                 )
                                 .desired_width(70.0),
                             )
-                        },
-                    );
-                    ui.label("F ±");
-                    ui.add(
-                        egui::TextEdit::singleline(&mut form.drift_range_ticks)
-                            .desired_width(55.0),
-                    );
-                });
+                        });
+                        ui.label("F ±");
+                        let response = crate::ui::widgets::clamped_integer_text_edit(
+                            ui,
+                            &mut form.drift_range_frames,
+                            55.0,
+                            0,
+                            crate::application::defaults::FIELD_TIMELEAP_DRIFT_RANGE_FRAMES_LIMIT,
+                        );
+                        let committed = response.lost_focus()
+                            || (response.has_focus()
+                                && ui.input(|input| input.key_pressed(egui::Key::Enter)));
+                        (response.changed(), committed)
+                    })
+                    .inner;
+                if drift_range_changed {
+                    state.clamp_confirmed_target_drift_range_frames();
+                }
+                if drift_range_committed {
+                    state.normalize_confirmed_target_drift_range_frames();
+                }
                 ui.horizontal(|ui| {
                     ui.label(texts.ui_label("猶予"));
                     ui.add(
@@ -612,9 +625,6 @@ pub(super) fn confirmed_target_search_tab_ui_with_worker_running(
                         SearchButtonAction::Search => search_requested = true,
                         SearchButtonAction::Cancel => cancel_requested = true,
                     }
-                }
-                if !running && !source_ready {
-                    ui.weak(texts.ui_label("Initial Seed・StartingFrame・NPC数・Frame1とTargetFrameを入力すると検索できます。"));
                 }
             },
         );
@@ -732,6 +742,15 @@ pub(super) fn timeleap_search_metadata_ui_with_texts(
                 .desired_width(90.0),
         );
         actions.edited |= starting_frame.changed();
+        if starting_frame.changed()
+            && state
+                .timeleap_source_starting_frame
+                .trim()
+                .parse::<i64>()
+                .is_ok()
+        {
+            state.clamp_timeleap_frame1_search_range();
+        }
         #[cfg(test)]
         {
             actions.starting_frame_rect = Some(starting_frame.rect);
@@ -763,7 +782,6 @@ pub(super) fn timeleap_search_metadata_ui_with_texts(
                     main_frame1_editable,
                 );
                 if main_frame1_editable && previous_main_frame1 != state.timeleap_frame1_input {
-                    state.invalidate_timeleap_frame1_preview();
                     actions.frame1_preview_requested = true;
                 }
             }
@@ -781,7 +799,6 @@ pub(super) fn timeleap_search_metadata_ui_with_texts(
                 actions.edited = true;
                 if main_frame1_editable && previous_main_frame1 != state.timeleap_source_frame1 {
                     state.timeleap_frame1_input = state.timeleap_source_frame1.clone();
-                    state.invalidate_timeleap_frame1_preview();
                     actions.frame1_preview_requested = true;
                 }
             }
@@ -911,12 +928,14 @@ pub(super) fn timeleap_search_column_widths(content_width: f32, gap: f32) -> (f3
 }
 
 const TIMELEAP_SECONDS_FILTER_LABEL: &str = "時間①秒数";
+const TIMELEAP_RANGE_HELP: &str =
+    "秒数は0～5000秒。Frame1検索範囲の幅は最大1,000,000Fです。上限を超える値は自動補正されます。";
 
 #[cfg(test)]
 pub(super) fn timeleap_filter_range_ui(
     ui: &mut egui::Ui,
     state: &mut FieldState,
-) -> [egui::Rect; 2] {
+) -> [egui::Rect; 5] {
     timeleap_filter_range_ui_with_texts(ui, state, &Texts::new(crate::ui::i18n::Language::Japanese))
 }
 
@@ -924,7 +943,9 @@ pub(super) fn timeleap_filter_range_ui_with_texts(
     ui: &mut egui::Ui,
     state: &mut FieldState,
     texts: &Texts,
-) -> [egui::Rect; 2] {
+) -> [egui::Rect; 5] {
+    state.clamp_timeleap_seconds_search_range();
+    state.clamp_timeleap_frame1_search_range();
     let mode_row = ui.horizontal(|ui| {
         ui.label(texts.ui_label("範囲指定"));
         egui::ComboBox::from_id_salt("timeleap-filter-mode")
@@ -943,12 +964,13 @@ pub(super) fn timeleap_filter_range_ui_with_texts(
                 ui.selectable_value(&mut state.timeleap_filter_mode, 1, texts.ui_label("Frame1"));
             });
     });
+    let frame1_upper_bound = FieldState::timeleap_frame1_input_upper_bound();
     let values_row = ui.horizontal(|ui| {
         let (min, max, width, unit) = if state.timeleap_filter_mode == 0 {
             (
                 &mut state.timeleap_seconds_min,
                 &mut state.timeleap_seconds_max,
-                48.0,
+                64.0,
                 "秒",
             )
         } else {
@@ -959,16 +981,59 @@ pub(super) fn timeleap_filter_range_ui_with_texts(
                 "F",
             )
         };
-        numeric_text_edit(ui, min, width, false, false);
+        let min_response = if state.timeleap_filter_mode == 0 {
+            crate::ui::widgets::clamped_integer_text_edit(
+                ui,
+                min,
+                width,
+                0,
+                crate::application::defaults::FIELD_TIMELEAP_SECONDS_LIMIT,
+            )
+        } else {
+            crate::ui::widgets::clamped_integer_text_edit(ui, min, width, 0, frame1_upper_bound)
+        };
         ui.label(texts.ui_label("～"));
-        numeric_text_edit(ui, max, width, false, false);
+        let max_response = if state.timeleap_filter_mode == 0 {
+            crate::ui::widgets::clamped_integer_text_edit(
+                ui,
+                max,
+                width,
+                0,
+                crate::application::defaults::FIELD_TIMELEAP_SECONDS_LIMIT,
+            )
+        } else {
+            crate::ui::widgets::clamped_integer_text_edit(ui, max, width, 0, frame1_upper_bound)
+        };
         ui.label(if unit == "秒" {
             texts.ui_label(unit)
         } else {
             unit
         });
+        let help = help_button(
+            ui,
+            "timeleap-frame1-range-help",
+            texts.ui_label(TIMELEAP_RANGE_HELP),
+        );
+        (
+            [min_response.rect, max_response.rect, help.rect],
+            min_response.changed(),
+            max_response.changed(),
+        )
     });
-    [mode_row.response.rect, values_row.response.rect]
+    if state.timeleap_filter_mode == 1 {
+        if values_row.inner.2 {
+            state.clamp_timeleap_frame1_search_range_preserving_max();
+        } else if values_row.inner.1 {
+            state.clamp_timeleap_frame1_search_range();
+        }
+    }
+    [
+        mode_row.response.rect,
+        values_row.response.rect,
+        values_row.inner.0[0],
+        values_row.inner.0[1],
+        values_row.inner.0[2],
+    ]
 }
 
 #[cfg(test)]

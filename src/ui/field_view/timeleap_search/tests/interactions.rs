@@ -1,6 +1,55 @@
 use super::*;
 
 #[test]
+fn drawing_search_method_does_not_change_execution_or_clear_frame1() {
+    for mode in [TimeleapMode::Dialogue, TimeleapMode::Courier] {
+        let mut state = FieldState::default();
+        state.timeleap_enabled = true;
+        state.timeleap_mode = mode;
+        state.timeleap_is_boy = false;
+        state.timeleap_frame1_reachable = Some(true);
+        let generation = state.timeleap_frame1_preview_generation();
+        let context = egui::Context::default();
+        let _ = context.run(egui::RawInput::default(), |context| {
+            egui::CentralPanel::default().show(context, |ui| {
+                let width = ui.available_width();
+                let result = timeleap_category_pokemon_method_controls(
+                    ui,
+                    &mut state,
+                    &Texts::new(crate::ui::i18n::Language::Japanese),
+                    "unchanged-method",
+                    width,
+                    None,
+                );
+                assert!(!result.preview_requested, "{mode:?}");
+            });
+        });
+        assert!(!state.timeleap_is_boy);
+        assert_eq!(state.timeleap_frame1_reachable, Some(true));
+        assert_eq!(state.timeleap_frame1_preview_generation(), generation);
+    }
+}
+
+#[test]
+fn locked_execution_method_does_not_change_when_search_method_is_edited() {
+    let mut state = FieldState::default();
+    state.timeleap_enabled = true;
+    state.timeleap_locked = true;
+    state.timeleap_stage = crate::application::field::TimeleapStage::Succeeded;
+    state.timeleap_mode = TimeleapMode::Dialogue;
+    state.timeleap_is_boy = true;
+    assert!(!apply_timeleap_method_selection(
+        &mut state,
+        crate::application::field::TimeleapMethodSelection::MenuGirl,
+    ));
+    assert_eq!(
+        (state.timeleap_mode, state.timeleap_is_boy),
+        (TimeleapMode::Dialogue, true)
+    );
+    assert_eq!(state.timeleap_search_method(), (TimeleapMode::Menu, false));
+}
+
+#[test]
 fn target_search_selection_controls_share_field_state_and_preview_path() {
     let mut state = FieldState::default();
     let context = egui::Context::default();
@@ -39,7 +88,7 @@ fn target_search_selection_controls_share_field_state_and_preview_path() {
         courier_category
     ));
     assert_eq!(state.timeleap_search_preset, 0);
-    assert!(apply_timeleap_preset_selection(&mut state));
+    assert!(!apply_timeleap_preset_selection(&mut state));
 
     assert!(apply_timeleap_method_selection(
         &mut state,
@@ -163,8 +212,9 @@ fn method_selector_remains_interactive_after_timeleap_is_locked() {
 
     assert_eq!(
         (state.timeleap_mode, state.timeleap_is_boy),
-        (TimeleapMode::Menu, false)
+        (TimeleapMode::Menu, true)
     );
+    assert_eq!(state.timeleap_search_method(), (TimeleapMode::Menu, false));
     assert!(
         state.timeleap_locked,
         "editing search conditions must not unlock execution"
@@ -253,7 +303,8 @@ fn delay_and_no_dex_search_options_remain_editable_without_resetting_locked_exec
     }
 
     assert!(state.timeleap_consider_delay_enabled);
-    assert!(state.timeleap_no_dex);
+    assert!(!state.timeleap_no_dex);
+    assert!(state.timeleap_search_no_dex());
     assert!(state.timeleap_locked);
     assert_eq!(
         state.timeleap_stage,

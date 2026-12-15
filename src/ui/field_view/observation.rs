@@ -163,6 +163,18 @@ pub(super) fn field_observation_ui(
             .on_hover_text(intervals_label);
         },
     );
+    if state.is_observing() && state.results.is_empty() {
+        if calculating {
+            ui.horizontal(|ui| {
+                ui.spinner();
+                ui.label(texts.field_observation_matching());
+            });
+        } else if state.search_exhausted {
+            ui.label(texts.notice(state.notice.as_deref().unwrap_or("候補が見つかりません")));
+        } else if let Some(notice) = state.notice.as_deref() {
+            ui.label(texts.notice(notice));
+        }
+    }
     // 明示的な遷移ボタンは孵化タブと同じ左下枠に常設する。実行中Timelineを停止し、
     // 実測Frame／idx補正欄を解放する唯一の操作で、Enterも同じ遷移を呼び出す。
     let shift_resolution_pending = state.timeleap_shift_resolution_pending();

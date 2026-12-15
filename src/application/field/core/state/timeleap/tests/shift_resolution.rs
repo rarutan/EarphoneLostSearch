@@ -377,7 +377,7 @@ fn shift_recheck_uses_adopted_observed_model_without_changing_npc_input() {
         pre_status: candidate_status.clone(),
         post_frame: 120,
         post_sfmt_position: 120,
-        post_status: candidate_status,
+        post_status: candidate_status.into(),
         target_inputs: vec![crate::domain::timeleap::TimeleapTargetInput {
             frame: 120,
             tick: 60,

@@ -62,7 +62,7 @@ pub(super) type PreparedTimeleapTargetOutput = Result<PreparedTimeleapTarget, Ap
 pub(super) type TimeleapCandidateOutput = (
     crate::domain::timeleap::TimeleapSearchKey,
     Result<
-        Vec<crate::domain::timeleap::TimeleapCandidateGroup>,
+        crate::domain::timeleap::TimeleapCandidateSearchOutput,
         crate::domain::timeleap::TimeleapSearchFailure,
     >,
 );

@@ -379,7 +379,7 @@ fn candidate_rows_keep_each_frame1_and_share_contiguous_grace() {
         pre_status: status.clone(),
         post_frame: 0,
         post_sfmt_position: 0,
-        post_status: status.clone(),
+        post_status: status.clone().into(),
         target_inputs: Vec::new().into(),
     };
     let groups = group_candidates(vec![make(10, 0), make(12, 1), make(20, 3)]);
@@ -405,7 +405,7 @@ fn seconds_window_includes_the_entire_intersecting_frame1_run() {
         pre_status: status.clone(),
         post_frame: 2_000,
         post_sfmt_position: 20,
-        post_status: status.clone(),
+        post_status: status.clone().into(),
         target_inputs: vec![TimeleapTargetInput {
             frame: 2_000,
             tick: tick + 20,
@@ -446,7 +446,7 @@ fn grace_counts_each_contiguous_candidate_tick_as_two_frames() {
             pre_status: status.clone(),
             post_frame: 0,
             post_sfmt_position: 0,
-            post_status: status.clone(),
+            post_status: status.clone().into(),
             target_inputs: Vec::new().into(),
         })
         .collect();
@@ -477,7 +477,7 @@ fn candidate_rows_keep_frame1_and_a_input_grace_independent() {
         pre_status: status.clone(),
         post_frame: 1_000,
         post_sfmt_position: 1_000,
-        post_status: status,
+        post_status: status.into(),
         target_inputs: vec![
             TimeleapTargetInput {
                 frame: 900,
@@ -531,7 +531,7 @@ fn candidate_grouping_falls_back_for_unsorted_duplicate_target_inputs() {
         pre_status: status.clone(),
         post_frame: 1_000,
         post_sfmt_position: 1_000,
-        post_status: status,
+        post_status: status.into(),
         target_inputs: vec![
             TimeleapTargetInput {
                 frame: 904,
@@ -588,7 +588,7 @@ fn contiguous_frame1_candidates_keep_distinct_target_pairs_and_shared_grace() {
         pre_status: status.clone(),
         post_frame: target_frame,
         post_sfmt_position: target_frame,
-        post_status: status.clone(),
+        post_status: status.clone().into(),
         target_inputs: vec![TimeleapTargetInput {
             frame: target_frame,
             tick: target_tick,
@@ -629,7 +629,7 @@ fn expanding_large_contiguous_group_keeps_each_candidate_without_copying_group_p
             pre_status: status.clone(),
             post_frame: 20_000 + tick,
             post_sfmt_position: 10_000 + tick,
-            post_status: status.clone(),
+            post_status: status.clone().into(),
             target_inputs: vec![TimeleapTargetInput {
                 frame: 20_000 + tick,
                 tick: 10_000 + tick,
@@ -674,7 +674,7 @@ fn candidate_group_expansion_honors_cancellation() {
             pre_status: status.clone(),
             post_frame: 20_000 + tick,
             post_sfmt_position: 10_000 + tick,
-            post_status: status.clone(),
+            post_status: status.clone().into(),
             target_inputs: vec![TimeleapTargetInput {
                 frame: 20_000 + tick,
                 tick: 10_000 + tick,
@@ -691,6 +691,9 @@ fn candidate_group_expansion_honors_cancellation() {
             candidates,
             0,
             CANDIDATE_COUNT,
+            0,
+            0,
+            usize::MAX,
             Some(&worker_cancel),
         )
     });
@@ -722,7 +725,7 @@ fn candidate_rows_match_frame1_and_target_for_each_reachable_tick() {
         pre_status: status.clone(),
         post_frame: target_frame,
         post_sfmt_position: target_frame,
-        post_status: status.clone(),
+        post_status: status.clone().into(),
         target_inputs: vec![TimeleapTargetInput {
             frame: target_frame,
             tick: target_tick,
@@ -762,10 +765,10 @@ fn candidate_keeps_elapsed_ticks_from_frame1_to_frame2() {
         pre_status: status.clone(),
         post_frame: 20,
         post_sfmt_position: 20,
-        post_status: status,
+        post_status: status.into(),
         target_inputs: Vec::new().into(),
     };
-    assert_eq!(candidate.frame1_to_frame2_ticks(), 30);
+    assert_eq!(candidate.post_tick - candidate.frame1_tick, 30);
 }
 
 #[test]
@@ -781,7 +784,7 @@ fn selection_prefers_set_frame_and_falls_back_to_later_middle() {
         pre_status: status.clone(),
         post_frame: 0,
         post_sfmt_position: position,
-        post_status: status.clone(),
+        post_status: status.clone().into(),
         target_inputs: Vec::new().into(),
     };
     let groups = group_candidates(vec![make(10, 0, 100), make(12, 1, 102), make(20, 3, 200)]);
@@ -818,7 +821,7 @@ fn selection_uses_exact_frame1_row_even_when_grace_runs_overlap() {
         pre_status: status.clone(),
         post_frame: target_frame,
         post_sfmt_position: position,
-        post_status: status.clone(),
+        post_status: status.clone().into(),
         target_inputs: vec![TimeleapTargetInput {
             frame: target_frame,
             tick: frame1_tick + 10,

@@ -23,7 +23,8 @@ pub(crate) use candidate_search::{
 pub(crate) use candidate_search::{
     run_timeleap_candidate_search, run_timeleap_frame1_preparation, select_candidate,
     timeleap_target_reachable_after_frame1, visit_matching_shift_continuations_cancelable,
-    TimeleapCandidate, TimeleapCandidateGroup, TimeleapContinuation, TimeleapFrame1Preparation,
+    CandidateStatusSnapshot, TimeleapCandidate, TimeleapCandidateGroup,
+    TimeleapCandidateSearchOutput, TimeleapContinuation, TimeleapFrame1Preparation,
     TimeleapSelection, TimeleapStatus, TimeleapTargetInput,
 };
 pub(crate) use confirmed_search::{
@@ -34,7 +35,6 @@ pub(crate) use runtime::predict_shift_times_until;
 #[allow(unused_imports)]
 pub(crate) use runtime::{advance_timeleap_runtime_tick, predict_shift_positions};
 
-const MAX_CANDIDATES: usize = 100_000;
 // One-model timelines can require substantially more game ticks than SFMT frames.
 // This ceiling leaves headroom for the full 50-million-frame domain while still
 // bounding malformed or unexpectedly stalled simulations.
@@ -46,7 +46,6 @@ const MERGE_CHECK_SFMT_INTERVAL: i64 = 64;
 #[cfg(test)]
 const MAX_CONSIDER_DELAY_SCAN_PATH_STATES: usize = 8_192;
 const MAX_PARALLEL_TIMELEAP_WORKERS: usize = 4;
-const MAX_TIMELEAP_MEMO_CACHE_BYTES: usize = 1024 * 1024 * 1024;
 
 #[cfg(test)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

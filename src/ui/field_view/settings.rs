@@ -32,6 +32,7 @@ pub(super) struct FieldSettingsActions {
     pub(super) confirmed_target_search_cancel_requested: bool,
     pub(super) confirmed_target_search_row:
         Option<crate::domain::timeleap::ConfirmedTargetSearchRow>,
+    pub(super) timeleap_candidate_to_set: Option<(i64, i64)>,
     pub(super) confirmed_target_offset_drift_frames: Option<i64>,
     pub(super) frame1_offset_to_set: Option<i64>,
     #[cfg(test)]
@@ -64,6 +65,7 @@ pub(super) fn field_settings_ui(
     let mut confirmed_target_search_requested = false;
     let mut confirmed_target_search_cancel_requested = false;
     let mut confirmed_target_search_row = None;
+    let mut timeleap_candidate_to_set = None;
     let mut confirmed_target_offset_drift_frames = None;
     let mut frame1_offset_to_set = None;
     if !viewport_only {
@@ -290,6 +292,26 @@ pub(super) fn field_settings_ui(
                                             super::timeleap_search::frame1_search_progress_ui(
                                                 ui, texts,
                                             );
+                                        } else if state.timeleap_candidate_search_failed() {
+                                            let message = match state.notice.as_deref() {
+                                                Some("入力したFrame1には通常Timelineで到達できません。") => {
+                                                    "指定したFrame1には到達できません。"
+                                                }
+                                                Some("指定した生成開始Frameには到達できません。") => {
+                                                    "指定した生成開始Frameには到達できません。"
+                                                }
+                                                _ => "検索に失敗しました。",
+                                            };
+                                            ui.allocate_ui_with_layout(
+                                                egui::vec2(
+                                                    ui.available_width(),
+                                                    ui.available_height(),
+                                                ),
+                                                egui::Layout::centered_and_justified(
+                                                    egui::Direction::TopDown,
+                                                ),
+                                                |ui| ui.label(texts.notice(message)),
+                                            );
                                         } else if state.timeleap_search_completed_without_candidates() {
                                             ui.allocate_ui_with_layout(
                                                 egui::vec2(ui.available_width(), ui.available_height()),
@@ -385,16 +407,7 @@ pub(super) fn field_settings_ui(
                                     );
                                 });
                                 if let Some((frame1, target_frame)) = frame1_to_set {
-                                    if state.set_timeleap_candidate_inputs(frame1, target_frame) {
-                                        if state.results.len() == 1 {
-                                            state.prepare_target_research(fps);
-                                        } else {
-                                            state.invalidate_search_results();
-                                        }
-                                        target_committed = true;
-                                    }
-                                    state.invalidate_timeleap_frame1_preview();
-                                    timeleap_frame1_preview_requested = true;
+                                    timeleap_candidate_to_set = Some((frame1, target_frame));
                                 }
                             } else if state.timeleap_search_tab == TIMELEAP_TAB_COURIER {
                             const COURIER_UI_SCALE: f32 = 1.3;
@@ -437,7 +450,7 @@ pub(super) fn field_settings_ui(
                             courier_style.spacing.icon_width_inner *= COURIER_UI_SCALE;
                             courier_style.spacing.icon_spacing *= COURIER_UI_SCALE;
                             courier_style.spacing.combo_height *= COURIER_UI_SCALE;
-                            ui.set_style(courier_style);
+                            ui.set_style(courier_style.clone());
                             ui.add_enabled_ui(
                                 state.timeleap_enabled
                                     && !state.timeleap_lifecycle_policy().configuration_locked,
@@ -487,10 +500,8 @@ pub(super) fn field_settings_ui(
                                             }
                                         }
                                     });
-                                    if courier_import_failed {
-                                        ui.label(texts.wc7_import_failed());
-                                    }
                                     let settings_content_height = ui.available_height();
+                                    let mut speed_checkbox_rect = None;
                                     ui.horizontal(|ui| {
                                         ui.allocate_ui_with_layout(
                                             egui::vec2(116.0 * COURIER_UI_SCALE, settings_content_height),
@@ -511,7 +522,15 @@ pub(super) fn field_settings_ui(
                                                         {
                                                             let mut fixed =
                                                                 state.timeleap_courier_fixed_ivs[index] >= 0;
-                                                            if ui.checkbox(&mut fixed, texts.ui_label(label)).changed() {
+                                                            let response = ui.checkbox(
+                                                                &mut fixed,
+                                                                texts.ui_label(label),
+                                                            );
+                                                            if index == 5 {
+                                                                speed_checkbox_rect =
+                                                                    Some(response.rect);
+                                                            }
+                                                            if response.changed() {
                                                                 state.timeleap_courier_fixed_ivs[index] =
                                                                     if fixed { 0 } else { -1 };
                                                             }
@@ -808,6 +827,33 @@ pub(super) fn field_settings_ui(
                                             },
                                         );
                                     });
+                                    let validation_message =
+                                        state.timeleap_courier_candidate_search_error();
+                                    if courier_import_failed || validation_message.is_some() {
+                                        if let Some(speed_rect) = speed_checkbox_rect {
+                                            egui::Area::new(egui::Id::new(
+                                                "timeleap-courier-validation-message",
+                                            ))
+                                            .order(egui::Order::Foreground)
+                                            .interactable(false)
+                                            .fixed_pos(egui::pos2(
+                                                speed_rect.left(),
+                                                speed_rect.bottom() + 4.0,
+                                            ))
+                                            .show(ui.ctx(), |ui| {
+                                                ui.set_style(courier_style.clone());
+                                                if courier_import_failed {
+                                                    ui.label(texts.wc7_import_failed());
+                                                }
+                                                if let Some(message) = validation_message {
+                                                    ui.colored_label(
+                                                        ui.visuals().error_fg_color,
+                                                        texts.notice(&message),
+                                                    );
+                                                }
+                                            });
+                                        }
+                                    }
                                 },
                             );
                             ui.set_style(original_style);
@@ -854,6 +900,26 @@ pub(super) fn field_settings_ui(
                                 confirmed_target_search_row = actions.selected_row;
                                 confirmed_target_offset_drift_frames =
                                     actions.offset_drift_frames;
+                            }
+                            if state.timeleap_result_limit_notice {
+                                let mut open = true;
+                                let mut dismiss = false;
+                                egui::Window::new(texts.ui_label("検索結果"))
+                                    .id(egui::Id::new("timeleap_result_limit_notice"))
+                                    .collapsible(false)
+                                    .resizable(false)
+                                    .open(&mut open)
+                                    .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
+                                    .show(ui.ctx(), |ui| {
+                                        ui.label(texts.timeleap_result_limit_notice());
+                                        ui.add_space(8.0);
+                                        if ui.button(texts.ui_label("閉じる")).clicked() {
+                                            dismiss = true;
+                                        }
+                                    });
+                                if !open || dismiss {
+                                    state.timeleap_result_limit_notice = false;
+                                }
                             }
                             };
                             match viewport_class {
@@ -987,6 +1053,7 @@ pub(super) fn field_settings_ui(
             confirmed_target_search_requested,
             confirmed_target_search_cancel_requested,
             confirmed_target_search_row,
+            timeleap_candidate_to_set,
             confirmed_target_offset_drift_frames,
             frame1_offset_to_set,
             #[cfg(test)]
@@ -1083,6 +1150,7 @@ pub(super) fn field_settings_ui(
         confirmed_target_search_requested,
         confirmed_target_search_cancel_requested,
         confirmed_target_search_row,
+        timeleap_candidate_to_set,
         confirmed_target_offset_drift_frames,
         frame1_offset_to_set,
         #[cfg(test)]
@@ -1107,6 +1175,7 @@ impl Default for FieldSettingsActions {
             confirmed_target_search_requested: false,
             confirmed_target_search_cancel_requested: false,
             confirmed_target_search_row: None,
+            timeleap_candidate_to_set: None,
             confirmed_target_offset_drift_frames: None,
             frame1_offset_to_set: None,
             #[cfg(test)]

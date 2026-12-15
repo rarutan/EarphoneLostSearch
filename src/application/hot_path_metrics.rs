@@ -47,6 +47,7 @@ impl HotPathTimer {
     fn with_enabled(operation: HotPath, enabled: bool) -> Self {
         #[cfg(not(debug_assertions))]
         let _ = operation;
+
         Self {
             #[cfg(debug_assertions)]
             operation,

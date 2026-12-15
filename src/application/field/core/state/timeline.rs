@@ -303,6 +303,7 @@ impl FieldState {
             projection_through_tick: self.timeline_projection_through_tick,
             timeleap_stage: self.timeleap_stage,
             timeleap_timeline_anchor: self.timeleap_timeline_anchor,
+            timeleap_assumed_transition_frames: self.timeleap_assumed_transition_frames,
             timeleap_recheck_pause_frame: self.timeleap_recheck_pause_frame,
             observation_anchor: self.observed.last().copied(),
             frame1_target_consumption: self.active_timeleap_frame1_target_consumption(),
@@ -494,7 +495,7 @@ pub(super) fn trim_timeline_history(result: &mut FieldResult) {
 }
 
 impl TimelineExtensionRequest {
-    fn current_timeline_frame(&self, fps: f64, now: Instant) -> Option<i64> {
+    pub(super) fn current_timeline_frame(&self, fps: f64, now: Instant) -> Option<i64> {
         if matches!(
             self.timeleap_stage,
             TimeleapStage::ShiftWaiting | TimeleapStage::Failed | TimeleapStage::Recheck
@@ -504,11 +505,13 @@ impl TimelineExtensionRequest {
             }
         }
         let anchor = self.timeleap_timeline_anchor.or(self.observation_anchor)?;
-        Some(
-            self.result.last_wait_frame
-                + seconds_to_game_frames(now.saturating_duration_since(anchor).as_secs_f64(), fps)
-                    .floor() as i64,
-        )
+        Some(timeline_position_after_anchor(
+            self.result.last_wait_frame,
+            self.timeleap_assumed_transition_frames,
+            anchor,
+            fps,
+            now,
+        ))
     }
 
     pub(crate) fn extend(

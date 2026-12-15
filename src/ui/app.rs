@@ -657,52 +657,7 @@ impl eframe::App for UiApp {
                     self.cancel_field_background_tasks();
                     self.clear_unused_sfmt_cache_files();
                 }
-                if field_actions.timeleap_search_cancel_requested {
-                    self.jobs.cancel_prepared_timeleap_target();
-                    self.jobs.field_timeleap_candidates.cancel();
-                    self.jobs.field_timeleap_target_check.cancel_and_discard();
-                    self.field.clear_timeleap_candidates();
-                }
-                if field_actions.timeleap_candidate_search_cancel_requested {
-                    self.jobs.field_timeleap_candidates.cancel();
-                }
-                if field_actions.confirmed_target_search_cancel_requested {
-                    self.jobs.field_confirmed_target_search.cancel();
-                }
-                if field_actions.timeleap_frame1_preview_requested {
-                    self.start_field_timeleap_frame1_preview(ctx);
-                }
-                if field_actions.timeleap_reachability_search_requested {
-                    self.start_field_timeleap_reachability(ctx);
-                }
-                if let Some(row) = field_actions.confirmed_target_search_row.as_ref() {
-                    if self.field.set_confirmed_target_frame_from_search_row(row) {
-                        self.field.prepare_target_research(self.state.fps_value());
-                    }
-                }
-                if let Some(frame1) = field_actions.timeleap_frame1_offset_frame {
-                    if self
-                        .field
-                        .apply_timeleap_frame1_offset(frame1, self.state.fastest_close)
-                        .is_some()
-                    {
-                        self.field
-                            .refresh_target_timer_for_offset(self.state.fps_value());
-                    }
-                }
-                if let Some(drift_frames) = field_actions.confirmed_target_offset_drift_frames {
-                    if self
-                        .field
-                        .apply_timeleap_offset_drift(drift_frames, self.state.fastest_close)
-                        .is_some()
-                    {
-                        self.field
-                            .refresh_target_timer_for_offset(self.state.fps_value());
-                    }
-                }
-                if field_actions.confirmed_target_search_requested {
-                    self.start_field_confirmed_target_search(ctx);
-                }
+                self.dispatch_timeleap_search_actions(ctx, &field_actions);
                 if field_actions.observe_requested {
                     self.record_field_blink(ctx);
                 }
@@ -760,9 +715,6 @@ impl eframe::App for UiApp {
                 // 確定したTargetから派生表示を更新する必要がある。
                 let target_refinement_requested =
                     field_actions.target_committed && self.field.target_research_pending;
-                if field_actions.timeleap_search_requested {
-                    self.request_field_timeleap_candidate_search(ctx);
-                }
                 let observation_search_requested =
                     field_actions.search_requested && self.field.intervals.len() >= 2;
                 if (target_refinement_requested || observation_search_requested)
@@ -1121,7 +1073,6 @@ impl eframe::App for UiApp {
         }
 
         self.show_correction_dialog(ctx, &texts);
-
         self.show_offset_manager(ctx, &texts);
 
         // The native Timeleap window is declared by its focused keepalive renderer while
@@ -1187,11 +1138,32 @@ impl UiApp {
         ctx: &egui::Context,
         actions: crate::ui::field_view::FieldUiActions,
     ) {
+        self.dispatch_timeleap_search_actions(ctx, &actions);
+    }
+
+    /// The same search-window actions must reach the execution owner regardless
+    /// of which main tab happens to be visible.
+    fn dispatch_timeleap_search_actions(
+        &mut self,
+        ctx: &egui::Context,
+        actions: &crate::ui::field_view::FieldUiActions,
+    ) {
+        if actions.timeleap_enabled_changed && self.field.timeleap_enabled {
+            self.field.select_timeleap_frame1_timer();
+        }
         if actions.timeleap_search_cancel_requested {
             self.jobs.cancel_prepared_timeleap_target();
             self.jobs.field_timeleap_candidates.cancel();
             self.jobs.field_timeleap_target_check.cancel_and_discard();
             self.field.clear_timeleap_candidates();
+            if self.field.timer_kind() == FieldTimerKind::Target
+                && self
+                    .field
+                    .start_target_timer(self.state.fps_value())
+                    .is_err()
+            {
+                self.field.normalize_timer_kind(self.state.fps_value());
+            }
         }
         if actions.timeleap_candidate_search_cancel_requested {
             self.jobs.field_timeleap_candidates.cancel();
@@ -1199,15 +1171,40 @@ impl UiApp {
         if actions.confirmed_target_search_cancel_requested {
             self.jobs.field_confirmed_target_search.cancel();
         }
-        if actions.timeleap_frame1_preview_requested {
+        if actions.timeleap_frame1_preview_requested && self.field.timeleap_enabled {
+            self.field.invalidate_timeleap_frame1_preview();
             self.start_field_timeleap_frame1_preview(ctx);
         }
         if actions.timeleap_reachability_search_requested {
             self.start_field_timeleap_reachability(ctx);
         }
         if let Some(row) = actions.confirmed_target_search_row.as_ref() {
-            if self.field.set_confirmed_target_frame_from_search_row(row) {
+            let previous_target = self.field.committed_target_frame();
+            if self.field.set_confirmed_target_frame_from_search_row(row)
+                && previous_target != self.field.committed_target_frame()
+                && self.field.results.len() == 1
+            {
                 self.field.prepare_target_research(self.state.fps_value());
+                self.start_field_search(ctx);
+            }
+        }
+        if let Some((frame1, target)) = actions.timeleap_candidate_to_set {
+            let previous_frame1 = self.field.timeleap_frame1_input.trim().parse::<i64>().ok();
+            let previous_target = self.field.committed_target_frame();
+            if self.field.set_timeleap_candidate_inputs(frame1, target) {
+                if previous_target != Some(target) {
+                    if self.field.results.len() == 1 {
+                        self.field.prepare_target_research(self.state.fps_value());
+                        self.start_field_search(ctx);
+                    } else {
+                        self.field.invalidate_search_results();
+                    }
+                }
+                if previous_frame1 != Some(frame1) {
+                    self.field.sync_timeleap_source_frame1_from_main();
+                    self.field.invalidate_timeleap_frame1_preview();
+                    self.start_field_timeleap_frame1_preview(ctx);
+                }
             }
         }
         if let Some(frame1) = actions.timeleap_frame1_offset_frame {

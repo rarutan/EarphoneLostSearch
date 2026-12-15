@@ -535,11 +535,13 @@ impl FieldState {
         let anchor = self
             .timeleap_timeline_anchor
             .or_else(|| self.observed.last().copied())?;
-        Some(
-            result.last_wait_frame
-                + seconds_to_game_frames(now.saturating_duration_since(anchor).as_secs_f64(), fps)
-                    .floor() as i64,
-        )
+        Some(timeline_position_after_anchor(
+            result.last_wait_frame,
+            self.timeleap_assumed_transition_frames,
+            anchor,
+            fps,
+            now,
+        ))
     }
 
     pub fn current_timeline_row(&self, fps: f64) -> Option<usize> {

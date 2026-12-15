@@ -229,7 +229,7 @@ pub(crate) fn run_timeleap_reachability_check(
     if cursor.frame > config.target_frame {
         return Ok(TimeleapReachability::GenerationFrameUnreachable);
     }
-    let mut status = candidate.post_status.clone();
+    let mut status = candidate.post_status.to_owned_status();
     let mut sfmt =
         cached_sfmt_at(cache, cursor.sfmt_position).map_err(TimeleapSearchFailure::Calculation)?;
 
@@ -309,7 +309,7 @@ pub(crate) fn run_confirmed_target_search(
                 || request.start.tick < 0))
         || !(0..=crate::domain::rng::MAX_SFMT_FRAME).contains(&request.baseline_target_frame)
         || !(0..=crate::domain::rng::MAX_SFMT_FRAME).contains(&request.generation_start_frame)
-        || !(0..=100_000).contains(&request.drift_range_ticks)
+        || !(0..=50_000).contains(&request.drift_range_ticks)
         || !(0..=98).contains(&request.grace_min_frames)
     {
         return Err(TimeleapSearchFailure::Calculation(
@@ -345,7 +345,7 @@ pub(crate) fn run_confirmed_target_search(
             frame: candidate.post_frame,
             sfmt_position: candidate.post_sfmt_position,
             tick: candidate.post_tick,
-            status: candidate.post_status.clone(),
+            status: candidate.post_status.to_owned_status(),
         }
     } else {
         request.start.clone()

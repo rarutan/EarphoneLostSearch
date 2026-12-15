@@ -301,7 +301,7 @@ fn enabling_timeleap_immediately_selects_frame1_timer_before_ready() {
     assert!(actions.enabled_changed);
     assert!(actions.frame1_preview_requested);
     assert!(state.timeleap_enabled);
-    assert_eq!(state.timer_kind(), FieldTimerKind::Target);
+    assert_eq!(state.timer_kind(), FieldTimerKind::NextBlink);
 }
 
 #[test]

@@ -380,8 +380,8 @@ impl FieldState {
     }
 
     pub fn is_observation_input_enabled(&self) -> bool {
-        // 候補0件で検索が終わっても、孵化側と同じく追加の瞬き入力を
-        // 受け付けて再検索できるようにする。一意候補だけは停止する。
+        // 候補なし後もログ用のShift入力は受け付ける。一意候補だけは停止し、
+        // exhausted後に検索を再開するかは入力イベント側で別に判定する。
         self.mode == FieldMode::Observing && self.results.len() != 1
     }
 
@@ -495,6 +495,7 @@ impl FieldState {
         self.target_research_pending = false;
         self.next_blink_out_of_range = false;
         self.target_input_locked = false;
+        self.release_timeleap_search_options();
         self.timeleap_locked = false;
         self.timeleap_stage = TimeleapStage::Off;
         self.cancel_timeleap_shift_resolution();
@@ -548,6 +549,7 @@ impl FieldState {
         self.target_research_pending = false;
         self.next_blink_out_of_range = false;
         self.target_input_locked = false;
+        self.release_timeleap_search_options();
         self.timeleap_locked = false;
         self.timeleap_stage = TimeleapStage::Off;
         self.cancel_timeleap_shift_resolution();

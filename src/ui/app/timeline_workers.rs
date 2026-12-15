@@ -297,6 +297,8 @@ impl UiApp {
         if self.jobs.field_generation.is_running() {
             return;
         }
+        self.field.search_exhausted = false;
+        self.field.clear_notice();
         let configs = match self.field.configs() {
             Ok(configs) => configs,
             Err(message) => {

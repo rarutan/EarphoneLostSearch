@@ -479,10 +479,11 @@ fn confirmed_target_search_button_emits_request_when_clicked_with_valid_inputs()
 fn frame1_search_button_changes_to_cancel_and_emits_the_matching_action() {
     let context = egui::Context::default();
     let screen_rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(500.0, 180.0));
-    for (running, expected_label, expected_action) in [
-        (false, "検索", SearchButtonAction::Search),
-        (true, "キャンセル", SearchButtonAction::Cancel),
+    for (inputs_valid, running, expected_label, expected_action) in [
+        (true, false, "検索", SearchButtonAction::Search),
+        (false, true, "キャンセル", SearchButtonAction::Cancel),
     ] {
+        let enabled = inputs_valid || running;
         let mut button_rect = egui::Rect::NOTHING;
         let initial = context.run(
             egui::RawInput {
@@ -493,7 +494,7 @@ fn frame1_search_button_changes_to_cancel_and_emits_the_matching_action() {
                 egui::CentralPanel::default().show(context, |ui| {
                     button_rect = timeleap_candidate_search_button_with_texts(
                         ui,
-                        true,
+                        enabled,
                         240.0,
                         &Texts::new(crate::ui::i18n::Language::Japanese),
                         running,
@@ -525,7 +526,7 @@ fn frame1_search_button_changes_to_cancel_and_emits_the_matching_action() {
                     egui::CentralPanel::default().show(context, |ui| {
                         let response = timeleap_candidate_search_button_with_texts(
                             ui,
-                            true,
+                            enabled,
                             240.0,
                             &Texts::new(crate::ui::i18n::Language::Japanese),
                             running,
@@ -707,7 +708,7 @@ fn frame1_range_filter_uses_two_rows_inside_the_restored_left_column() {
     for filter_mode in [0, 1] {
         let mut state = FieldState::default();
         state.timeleap_filter_mode = filter_mode;
-        let mut rows = [egui::Rect::NOTHING; 2];
+        let mut rows = [egui::Rect::NOTHING; 5];
         let output = context.run(
             egui::RawInput {
                 screen_rect: Some(screen_rect),
@@ -741,7 +742,58 @@ fn frame1_range_filter_uses_two_rows_inside_the_restored_left_column() {
             .iter()
             .all(|row| row.left() >= 8.0 && row.right() <= 286.0));
         assert!(rows[1].bottom() < 120.0, "range rows must fit in panel");
+        assert!(rows[2].right() <= rows[3].left());
+        assert!(rows[3].right() <= rows[4].left());
+        assert!(rows[4].top() >= rows[1].top() && rows[4].bottom() <= rows[1].bottom());
+        assert!(output.shapes.iter().any(|clipped| matches!(
+            &clipped.shape,
+            egui::Shape::Text(text) if text.galley.job.text == "?"
+        )));
     }
+}
+
+#[test]
+fn frame1_range_ui_clamps_both_saved_modes_and_localizes_the_help() {
+    let context = egui::Context::default();
+    let screen_rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(420.0, 180.0));
+    let mut state = FieldState::default();
+    state.timeleap_source_starting_frame = "50000".into();
+    state.timeleap_seconds_min = "5001".into();
+    state.timeleap_seconds_max = "999999999999999999999999".into();
+    state.timeleap_frame1_min = "-1".into();
+    state.timeleap_frame1_max = "1050001".into();
+    state.timeleap_filter_mode = 1;
+
+    let mut layout = [egui::Rect::NOTHING; 5];
+    let _ = context.run(
+        egui::RawInput {
+            screen_rect: Some(screen_rect),
+            ..Default::default()
+        },
+        |context| {
+            egui::CentralPanel::default().show(context, |ui| {
+                ui.allocate_ui_with_layout(
+                    egui::vec2(278.0, 120.0),
+                    egui::Layout::top_down(egui::Align::Min),
+                    |ui| layout = timeleap_filter_range_ui(ui, &mut state),
+                );
+            });
+        },
+    );
+
+    assert_eq!(state.timeleap_seconds_min, "5000");
+    assert_eq!(state.timeleap_seconds_max, "5000");
+    assert_eq!(state.timeleap_frame1_min, "0");
+    assert_eq!(state.timeleap_frame1_max, "1000000");
+    assert!(layout[3].right() <= layout[4].left());
+    assert!(layout[4].right() <= 286.0);
+
+    let english = Texts::new(crate::ui::i18n::Language::English);
+    let help = english.ui_label(super::super::TIMELEAP_RANGE_HELP);
+    assert!(help.contains("0–5,000"));
+    assert!(help.contains("range can span up to 1,000,000 frames"));
+    assert!(help.contains("clamped"));
+    assert!(!help.contains("50,000,000"));
 }
 
 #[test]

@@ -177,13 +177,25 @@ fn observation_input_is_capped_at_sixty_four_blinks() {
 }
 
 #[test]
-fn zero_candidate_search_allows_additional_shift_for_retry() {
+fn zero_candidate_search_keeps_additional_shift_as_log_only() {
     let mut state = FieldState::default();
     state.mode = FieldMode::Observing;
     state.search_exhausted = true;
+    state.notice = Some("候補が見つかりません".to_owned());
+    state.observed = vec![Instant::now() - std::time::Duration::from_secs(1)];
     assert!(state.is_observation_input_enabled());
+    state.observe(crate::domain::timing::DEFAULT_FPS);
+    assert_eq!(state.observed.len(), 2);
+    assert_eq!(state.intervals.len(), 1);
+    assert!(state.search_exhausted);
+    assert_eq!(state.notice.as_deref(), Some("候補が見つかりません"));
+
+    state.cancel_observation();
     state.start_observation();
     assert!(state.is_observation_input_enabled());
+    assert!(!state.search_exhausted);
+    assert!(state.observed.is_empty());
+    assert!(state.intervals.is_empty());
 }
 
 #[test]

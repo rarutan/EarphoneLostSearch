@@ -19,7 +19,7 @@ fn confirmed_target_search_state() -> FieldState {
         pre_status: status.clone(),
         post_frame: 500,
         post_sfmt_position: 500,
-        post_status: status,
+        post_status: status.into(),
         target_inputs: vec![crate::domain::timeleap::TimeleapTargetInput {
             frame: 500,
             tick: 250,
