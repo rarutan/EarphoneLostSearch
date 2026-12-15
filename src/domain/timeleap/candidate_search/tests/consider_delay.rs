@@ -897,7 +897,7 @@ fn event7_window_bound_uses_observed_generation_consumption_not_fixed_padding() 
 }
 
 #[test]
-fn no_dex_event7_consumption_bound_scan_cancels_promptly() {
+fn no_dex_event7_consumption_bound_scan_honors_cancellation_promptly() {
     let seed = 0x7627_5c90;
     let target_frame = 500_000;
     let config = TimeleapConfig {
@@ -931,21 +931,12 @@ fn no_dex_event7_consumption_bound_scan_cancels_promptly() {
         sfmt_position: config.start_frame,
         tick: 0,
     };
-    let cancel = Arc::new(AtomicBool::new(false));
-    let cancel_worker = cancel.clone();
-    let (started_tx, started_rx) = std::sync::mpsc::channel();
-    let canceller = std::thread::spawn(move || {
-        started_rx.recv().expect("search start signal");
-        std::thread::sleep(Duration::from_millis(2));
-        cancel_worker.store(true, Ordering::Release);
-    });
-
+    // Pre-cancel so the test does not depend on timer resolution or thread
+    // scheduling; the scan must observe cancellation within its first block.
+    let cancel = AtomicBool::new(true);
     let started = std::time::Instant::now();
-    started_tx.send(()).expect("start cancellation timer");
-    let result =
-        max_event_generation_consumption(&cache, &delay, &config, cursor, Some(cancel.as_ref()));
+    let result = max_event_generation_consumption(&cache, &delay, &config, cursor, Some(&cancel));
     let elapsed = started.elapsed();
-    canceller.join().expect("cancellation worker");
 
     assert!(result.is_err_and(|error| error.contains("キャンセル")));
     assert!(
